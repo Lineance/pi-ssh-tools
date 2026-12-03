@@ -43,6 +43,16 @@ export const CHANNEL_LOOP = [
 	// GNU base64 uses -d, BSD/macOS uses -D; fail before reading stdin so the retry works.
 	"b64dec() { base64 -d 2>/dev/null || base64 -D 2>/dev/null; }",
 	"spill=",
+	// Soft cancel needs fractional `read -t` polling (bash 4+). macOS ships bash
+	// 3.2, where `-t 0.01` is a usage error (exit 2): probe once and fall back to
+	// foreground execution there — cancels then surface through the client's
+	// grace timer instead.
+	'CANCEL=0',
+	'if [ -n "${BASH_VERSION:-}" ]; then',
+	'  rc=0',
+	'  read -r -t 0.01 _cancel_probe </dev/null 2>/dev/null || rc=$?',
+	'  [ "$rc" -ne 2 ] && CANCEL=1',
+	"fi",
 	"while :; do",
 	'  if [ -n "$spill" ]; then',
 	"    IFS=' ' read -r tag tok stdb64 scriptb64 <<EOF_SPILL",

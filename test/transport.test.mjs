@@ -2,6 +2,7 @@
 // script speaking the channel protocol with scripted failures (banner, early
 // exit, slow commands). No network involved.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { loadExtensionModule, discoverBash } from "./loader.mjs";
 import { CHANNEL_LOOP } from "../channel.ts";
@@ -9,6 +10,11 @@ import { CHANNEL_LOOP } from "../channel.ts";
 const mod = await loadExtensionModule();
 const { SessionTransport, MuxTransport } = mod;
 const bash = discoverBash();
+// Same degradation as channel.test.mjs: without fractional `read -t` the remote
+// loop falls back to foreground execution and soft cancel degrades by design.
+const fractionalRead =
+	spawnSync(bash, ["-c", "read -r -t 0.01 x </dev/null 2>/dev/null; exit $?"], { encoding: "utf8" }).status !== 2;
+const cancelSkip = fractionalRead ? false : "bash lacks fractional read -t; soft cancel degrades to foreground";
 
 const sessionConfig = (overrides = {}) => ({
 	transport: "ssh-session",
@@ -105,7 +111,7 @@ test("connection failures arm a reconnect backoff that fails fast", async () => 
 	}
 });
 
-test("timeout cancels the remote command and keeps the session usable", async () => {
+test("timeout cancels the remote command and keeps the session usable", { skip: cancelSkip }, async () => {
 	const transport = makeSessionTransport(CHANNEL_LOOP);
 	try {
 		await assert.rejects(() => transport.exec("host1", "sleep 5", { timeoutSeconds: 0.5 }), /timeout/);

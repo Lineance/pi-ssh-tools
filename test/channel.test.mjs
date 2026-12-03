@@ -16,6 +16,12 @@ if (process.platform === "win32") {
 candidates.push("/bin/bash", "bash");
 const bash = candidates.find((candidate) => candidate && spawnSync(candidate, ["-c", "true"]).status === 0) ?? "bash";
 const probe = spawnSync(bash, ["-c", "command -v base64 >/dev/null && echo ok"], { encoding: "utf8" });
+// Soft cancel needs fractional `read -t` polling (bash 4+); macOS ships bash 3.2,
+// where the loop degrades to foreground execution by design. The cancel tests
+// assert the soft-cancel path and must be skipped on such shells.
+const fractionalRead =
+	spawnSync(bash, ["-c", "read -r -t 0.01 x </dev/null 2>/dev/null; exit $?"], { encoding: "utf8" }).status !== 2;
+const cancelSkip = fractionalRead ? false : `bash ${bash} lacks fractional read -t; soft cancel degrades to foreground`;
 if (probe.status !== 0) {
 	test("channel", { skip: `no usable bash+base64 at ${bash}` }, () => {});
 } else {
@@ -137,7 +143,7 @@ test("channel temp files and child output files are private", async () => {
 	// stops the remote command and the channel keeps serving the next request.
 	// The shortened grace makes a broken KILL path fail these tests: without a
 	// timely CODE frame the escalation would tear the channel down instead.
-	test("timeout cancels the command and keeps the channel alive", async () => {
+	test("timeout cancels the command and keeps the channel alive", { skip: cancelSkip }, async () => {
 		const previousGrace = PersistChannel.cancelGraceMs;
 		PersistChannel.cancelGraceMs = 2000;
 		const channel = make();
@@ -154,7 +160,7 @@ test("channel temp files and child output files are private", async () => {
 		}
 	});
 
-	test("abort cancels the command and keeps the channel alive", async () => {
+	test("abort cancels the command and keeps the channel alive", { skip: cancelSkip }, async () => {
 		const previousGrace = PersistChannel.cancelGraceMs;
 		PersistChannel.cancelGraceMs = 2000;
 		const channel = make();

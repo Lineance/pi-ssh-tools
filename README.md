@@ -137,6 +137,8 @@ dependencies.
 
 ## Tests
 
+Requires Node ≥ 22 on the machine running pi.
+
 ```bash
 npm test                                   # 73 unit/integration tests (channel protocol, transports, sessions, /ssh)
 node scripts/verify-session.mjs <host>     # real host: per-call latency + connection count
