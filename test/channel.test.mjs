@@ -148,7 +148,7 @@ test("channel temp files and child output files are private", async () => {
 		PersistChannel.cancelGraceMs = 2000;
 		const channel = make();
 		try {
-			await assert.rejects(() => channel.exec("sleep 5", { timeoutSeconds: 0.3 }), /timeout/);
+			await assert.rejects(() => channel.exec("sleep 3", { timeoutSeconds: 0.3 }), /timeout/);
 			assert.equal(channel.alive, true, "channel survives the timeout");
 			assert.equal(channel.connections, 1, "no reconnect happened");
 			const recovered = await channel.exec("echo back");
@@ -166,7 +166,7 @@ test("channel temp files and child output files are private", async () => {
 		const channel = make();
 		try {
 			const controller = new AbortController();
-			const pending = channel.exec("sleep 5", { signal: controller.signal });
+			const pending = channel.exec("sleep 3", { signal: controller.signal });
 			setTimeout(() => controller.abort(), 150);
 			await assert.rejects(() => pending, /aborted/);
 			assert.equal(channel.alive, true);
