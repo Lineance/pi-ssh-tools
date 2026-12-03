@@ -10,11 +10,15 @@ import { CHANNEL_LOOP } from "../channel.ts";
 const mod = await loadExtensionModule();
 const { SessionTransport, MuxTransport } = mod;
 const bash = discoverBash();
-// Same degradation as channel.test.mjs: without fractional `read -t` the remote
-// loop falls back to foreground execution and soft cancel degrades by design.
-const fractionalRead =
-	spawnSync(bash, ["-c", "read -r -t 0.01 x </dev/null 2>/dev/null; exit $?"], { encoding: "utf8" }).status !== 2;
-const cancelSkip = fractionalRead ? false : "bash lacks fractional read -t; soft cancel degrades to foreground";
+// Same degradation as channel.test.mjs: without fractional `read -t` reporting
+// >128 on timeout (bash 4+), the remote loop falls back to foreground execution
+// and soft cancel degrades by design.
+const fractionalRead = spawnSync(
+	bash,
+	["-c", "IFS=' ' read -r -t 0.01 x < <(sleep 1); rc=$?; [ $rc -gt 128 ] && exit 0; exit 1"],
+	{ encoding: "utf8" },
+).status === 0;
+const cancelSkip = fractionalRead ? false : "bash lacks reliable fractional read -t; soft cancel degrades to foreground";
 
 const sessionConfig = (overrides = {}) => ({
 	transport: "ssh-session",

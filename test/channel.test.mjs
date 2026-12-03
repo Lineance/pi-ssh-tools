@@ -16,12 +16,15 @@ if (process.platform === "win32") {
 candidates.push("/bin/bash", "bash");
 const bash = candidates.find((candidate) => candidate && spawnSync(candidate, ["-c", "true"]).status === 0) ?? "bash";
 const probe = spawnSync(bash, ["-c", "command -v base64 >/dev/null && echo ok"], { encoding: "utf8" });
-// Soft cancel needs fractional `read -t` polling (bash 4+); macOS ships bash 3.2,
-// where the loop degrades to foreground execution by design. The cancel tests
-// assert the soft-cancel path and must be skipped on such shells.
-const fractionalRead =
-	spawnSync(bash, ["-c", "read -r -t 0.01 x </dev/null 2>/dev/null; exit $?"], { encoding: "utf8" }).status !== 2;
-const cancelSkip = fractionalRead ? false : `bash ${bash} lacks fractional read -t; soft cancel degrades to foreground`;
+// Soft cancel needs fractional `read -t` polling whose timeout reports >128
+// (bash 4+). macOS bash 3.2 reports 1 on timeout and 2 on fractional usage —
+// both mean the loop degrades to foreground execution, so skip these tests.
+const fractionalRead = spawnSync(
+	bash,
+	["-c", "IFS=' ' read -r -t 0.01 x < <(sleep 1); rc=$?; [ $rc -gt 128 ] && exit 0; exit 1"],
+	{ encoding: "utf8" },
+).status === 0;
+const cancelSkip = fractionalRead ? false : `bash ${bash} lacks reliable fractional read -t; soft cancel degrades to foreground`;
 if (probe.status !== 0) {
 	test("channel", { skip: `no usable bash+base64 at ${bash}` }, () => {});
 } else {
