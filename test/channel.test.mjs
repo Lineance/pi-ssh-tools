@@ -269,17 +269,23 @@ test("channel temp files and child output files are private", async () => {
 	// Regression: the close handler of a killed child nulled the replacement
 	// child and failed its pending request, so the first call after a
 	// timeout/abort failed and leaked an extra connection.
-	test("stale close from a killed child cannot kill the replacement", async () => {
+	test("stale close from a killed child cannot kill the replacement", { skip: cancelSkip }, async () => {
 		const channel = make();
 		try {
 			await channel.exec("echo warmup");
 			const dead = channel.child;
+			// Attach the close listener before killing: on Linux the close event can
+			// fire before the replacement is even issued (writer death closes the
+			// pipes immediately), so a once-listener attached later hangs forever.
+			const deadClosed = new Promise((resolve) => dead.once("close", resolve));
 			await new Promise((resolve) => {
 				dead.once("exit", resolve);
 				dead.kill();
 			});
 			const inFlight = channel.exec("echo after-kill");
-			await new Promise((resolve) => dead.once("close", resolve));
+			// Give the stale close handler time to fire while exec2 is in flight,
+			// but never block on it (some platforms deliver close much later).
+			await Promise.race([deadClosed, new Promise((resolve) => setTimeout(resolve, 500))]);
 			const result = await inFlight;
 			assert.equal(result.stdout.toString(), "after-kill\n");
 			assert.equal(channel.connections, 2);

@@ -250,7 +250,12 @@ test("host overrides: pinned keys ignore env; unpinned keys still honor env", ()
 	assert.equal(pinned.transport, "ssh-session", "host pin beats env");
 	assert.equal(pinned.controlPath, "/ pinned", "unpinned key still reads env");
 	const unpinned = parseSshToolsConfig(raw, { PI_SSH_TRANSPORT: "wsl" }, "other");
-	assert.equal(unpinned.transport, "wsl", "env beats global when no host entry");
+	if (process.platform === "win32") {
+		assert.equal(unpinned.transport, "wsl", "env beats global when no host entry");
+	} else {
+		// wsl requires wsl.exe: off Windows the transport falls back by design.
+		assert.equal(unpinned.transport, "ssh-session", "wsl falls back off Windows");
+	}
 });
 
 test("host overrides: pinned multiplex ignores PI_SSH_MUX", () => {
