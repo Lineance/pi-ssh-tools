@@ -1,0 +1,35 @@
+{
+  "name": "pi-ssh-tools",
+  "version": "0.2.0",
+  "description": "SSH tools for pi: one persistent command channel per host, multiple hosts at once, native/WSL/ControlMaster transports on Windows, Linux, and macOS.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "ssh",
+    "persistent-session",
+    "multi-host",
+    "wsl",
+    "windows",
+    "linux",
+    "controlmaster",
+    "remote"
+  ],
+  "author": "Can Celik (original @ogulcancelik/pi-ssh-tools)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "verify": "node scripts/verify-session.mjs"
+  }
+}
