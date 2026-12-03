@@ -2,13 +2,30 @@
 // at runtime; outside pi we map them to local stubs so the module can be imported.
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const agentNpm = process.env.PI_AGENT_NPM ?? join(homedir(), ".pi", "agent", "npm");
-const require = createRequire(join(agentNpm, "package.json"));
-const { createJiti } = require("jiti");
+
+/**
+ * Resolves jiti from the local pi install when present (same version the pi
+ * runtime uses); otherwise from a project-local `npm install --no-save jiti`
+ * performed by the CI workflow.
+ */
+async function resolveCreateJiti() {
+	if (existsSync(agentNpm)) {
+		try {
+			return createRequire(join(agentNpm, "package.json"))("jiti").createJiti;
+		} catch {
+			// fall through to the project-local copy
+		}
+	}
+	const { createJiti } = await import("jiti");
+	return createJiti;
+}
+
 const here = import.meta.dirname;
 
 export const extensionEntry = pathToFileURL(join(here, "..", "index.ts")).href;
@@ -35,7 +52,8 @@ export function discoverBash() {
 	return usable ?? "bash";
 }
 
-export function loadExtensionModule() {
+export async function loadExtensionModule() {
+	const createJiti = await resolveCreateJiti();
 	const jiti = createJiti(import.meta.filename, {
 		moduleCache: false,
 		fsCache: false,

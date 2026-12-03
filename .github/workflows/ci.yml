@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      # The test suite stubs the two @earendil-works/* runtime modules and
-      # typebox, so no npm install is required.
+      # The test suite stubs the two @earendil-works/* runtime modules, but the
+      # TS loader needs jiti (resolved project-locally when ~/.pi/agent is absent).
+      - run: npm install --no-save --no-package-lock jiti
       - run: npm test
