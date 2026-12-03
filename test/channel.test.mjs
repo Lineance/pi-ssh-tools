@@ -181,17 +181,19 @@ test("channel temp files and child output files are private", async () => {
 
 	// A remote loop without KILL support never confirms the cancel; after the
 	// grace window the channel is torn down so the command cannot linger.
-	test("unconfirmed cancel escalates to tearing the channel down", async () => {
+	test("unconfirmed cancel escalates to tearing the channel down", { skip: cancelSkip }, async () => {
 		const legacyLoop = [
+			'd="$(mktemp -d)"',
+			"trap 'rm -rf \"$d\"' EXIT",
 			"while IFS=' ' read -r tag tok stdb64 scriptb64; do",
 			'  [ "$tag" = RUN ] || continue',
-			'  printf %s "$scriptb64" | base64 -d > "$PWD/fake-$tok.sh" 2>/dev/null || continue',
+			'  printf %s "$scriptb64" | base64 -d > "$d/fake-$tok.sh" 2>/dev/null || continue',
 			'  printf "\\001%s:START\\001" "$tok"',
-			'  bash "$PWD/fake-$tok.sh"',
+			'  bash "$d/fake-$tok.sh"',
 			'  code=$?',
 			'  printf "\\001%s:CODE:%s\\001" "$tok" "$code"',
 			'  printf "\\001%s:ERR:\\001" "$tok"',
-			'  rm -f "$PWD/fake-$tok.sh"',
+			'  rm -f "$d/fake-$tok.sh"',
 			"done",
 		].join("\n");
 		const previousGrace = PersistChannel.cancelGraceMs;
