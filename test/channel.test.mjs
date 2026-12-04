@@ -38,7 +38,9 @@ if (probe.status !== 0) {
 			assert.equal(result.stderr.toString(), "");
 			assert.equal(result.exitCode, 0);
 			assert.equal(channel.connections, 1);
-			for (let i = 0; i < 20; i++) {
+			// 6 iterations: enough to prove persistence. Keep the count low —
+			// MSYS bash rounds read -t polls to ~1s and spawns cost ~200ms.
+			for (let i = 0; i < 6; i++) {
 				const again = await channel.exec(`echo run-${i}`);
 				assert.equal(again.stdout.toString(), `run-${i}\n`);
 			}
