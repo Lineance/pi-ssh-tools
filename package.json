@@ -17,6 +17,10 @@
   ],
   "author": "Can Celik (original @ogulcancelik/pi-ssh-tools)",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lineance/pi-ssh-tools.git"
+  },
   "files": [
     "index.ts",
     "channel.ts",
