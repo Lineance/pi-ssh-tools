@@ -4,10 +4,17 @@ import { extname, isAbsolute, join, posix, relative, sep } from "node:path";
 import { Type } from "typebox";
 import {
 	assertSafeRemote,
+	buildWslAskpassEnv,
 	createTransport,
+	ensureWslAskpassHelper,
 	loadSshToolsConfig,
+	removeWslAskpassHelpers,
+	setAskpassAuthDeniedHandler,
+	setAskpassEnvProvider,
 	shellQuote,
+	type AskpassEnvProvider,
 } from "./transport.ts";
+import { AskpassBroker } from "./askpass.ts";
 import {
 	SshSessionManager,
 	defaultSessionDeps,
@@ -35,14 +42,31 @@ export {
 	buildSshControlInvocation,
 	buildSessionInvocation,
 	buildSshInvocation,
+	buildWslAskpassEnv,
 	createTransport,
+	ensureWslAskpassHelper,
 	isSessionKind,
 	isSessionTransport,
 	loadSshToolsConfig,
 	MuxTransport,
 	parseSshToolsConfig,
+	removeWslAskpassHelpers,
 	SessionTransport,
+	setAskpassAuthDeniedHandler,
+	setAskpassEnvProvider,
+	type AskpassAuthDeniedHandler,
+	type AskpassEnvProvider,
 } from "./transport.ts";
+export {
+	AskpassBroker,
+	ASKPASS_RUNNER_WINDOWS,
+	buildAskpassSpawnEnv,
+	buildWslPasswordSpawnEnv,
+	isPasswordStylePrompt,
+	PasswordStore,
+	parsePasswordPrompt,
+	WSL_ASKPASS_HELPER_SCRIPT,
+} from "./askpass.ts";
 export { defaultSessionDeps, SshSession, SshSessionManager } from "./session.ts";
 export type {
 	ExecResult,
@@ -57,6 +81,97 @@ export type {
 const SSH_STATUS_KEY = "ssh-tools";
 const SSH_TOOL_NAMES = ["ssh_read", "ssh_write", "ssh_edit", "ssh_bash", "ssh_switch"] as const;
 const SSH_CONFIG_PATH = join(homedir(), ".ssh", "config");
+
+/** ssh's auth-failure marker; the only signal that a stored password is stale. */
+const AUTH_DENIED = /Permission denied/;
+
+/**
+ * Strips terminal escape sequences and control characters from server-derived
+ * text (stderr diagnostics, banners, remote cwd) before it reaches TUI
+ * notifications. The prompt side of askpass has its own charset allowlist;
+ * this is the denylist counterpart for free-form diagnostics.
+ */
+function sanitizeRemoteText(text: string): string {
+	return text
+		// CSI/OSC/2-char C1 escape sequences
+		.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g, "")
+		// remaining C0 controls except newline and tab
+		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
+type PasswordUiContext = {
+	hasUI?: boolean;
+	ui: {
+		custom?: (
+			factory: (
+				tui: { requestRender(force?: boolean): void },
+				theme: { fg(color: string, text: string): string },
+				keybindings: unknown,
+				done: (result: string | undefined) => void,
+			) => unknown,
+			options?: { overlay?: boolean; blocked?: { kind: string; message: string } },
+		) => Promise<string | undefined>;
+	};
+};
+
+/**
+ * Masked password prompt built on ctx.ui.custom: renders asterisks instead of
+ * the typed characters (the stock input() dialog would echo them). Enter
+ * submits, Esc/Ctrl+C cancels, multi-character input (paste) is accepted.
+ */
+async function promptPasswordMasked(uiCtx: PasswordUiContext, title: string): Promise<string | undefined> {
+	const custom = uiCtx.ui.custom;
+	if (!custom) {
+		return undefined;
+	}
+	return custom(
+		(tui, theme, _keybindings, done) => {
+			let value = "";
+			return {
+				render(_width: number): readonly string[] {
+					const masked = "*".repeat(value.length);
+					return [
+						theme.fg("accent", title),
+						theme.fg("toolTitle", `> ${masked}`) + theme.fg("muted", "_"),
+						theme.fg("muted", "Enter to submit · Esc to cancel · first connect trusts the host key (accept-new)"),
+					];
+				},
+				handleInput(data: string): void {
+					if (data === "\r" || data === "\n") {
+						if (value.length > 0) {
+							done(value);
+						}
+						return;
+					}
+					if (data === "\x1b" || data === "\x03") {
+						done(undefined);
+						return;
+					}
+					if (data === "\x7f" || data === "\b") {
+						value = value.slice(0, -1);
+						tui.requestRender();
+						return;
+					}
+					if (data.startsWith("\x1b")) {
+						// Arrow keys and friends: ignored.
+						return;
+					}
+					const printable = [...data].filter((ch) => ch >= " " && ch !== "\x7f").join("");
+					if (printable) {
+						value += printable;
+						tui.requestRender();
+					}
+				},
+			};
+		},
+		{ overlay: true, blocked: { kind: "question", message: title } },
+	);
+}
+
+function passwordPromptTitle(remote: string, user?: string, host?: string): string {
+	const target = user && host ? `${user}@${host}` : host ?? user ?? remote;
+	return `SSH password — ${target}`;
+}
 
 function normalizeRemoteDir(path: string): string {
 	return path.length > 1 ? path.replace(/\/+$/, "") : path;
@@ -268,6 +383,60 @@ function disableSshTools(pi: ExtensionAPI) {
 export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = defaultSessionDeps) {
 	const manager = new SshSessionManager(deps);
 
+	// Latest UI-capable context; the askpass broker prompts through it. Updated
+	// at every command/tool entry point below.
+	let uiCtx: PasswordUiContext | null = null;
+	const noteUiCtx = (ctx: unknown): void => {
+		if (ctx && typeof ctx === "object" && (ctx as PasswordUiContext).ui) {
+			uiCtx = ctx as PasswordUiContext;
+		}
+	};
+
+	// Password login: credentials live in this broker's memory only. The pipe
+	// transports (POSIX/Windows native) answer askpass requests over a local
+	// named-pipe/unix-socket HTTP endpoint; WSL forwards via WSLENV instead.
+	const broker = new AskpassBroker({
+		canPrompt: () => uiCtx !== null && uiCtx.hasUI !== false && typeof uiCtx.ui?.custom === "function",
+		prompt: async ({ remote, user, host }) => {
+			if (!uiCtx) {
+				return undefined;
+			}
+			return promptPasswordMasked(uiCtx, passwordPromptTitle(remote, user, host));
+		},
+	});
+	const askpassProvider: AskpassEnvProvider = async (remote, config) => {
+		if (config.transport === "wsl" || config.transport === "wsl-session") {
+			const password = broker.wslPassword(remote);
+			if (password === null) {
+				return undefined;
+			}
+			const helperPath = await ensureWslAskpassHelper(config);
+			if (!helperPath) {
+				return undefined;
+			}
+			return buildWslAskpassEnv(password, helperPath);
+		}
+		return (await broker.pipeSpawnEnv(remote)) ?? undefined;
+	};
+	setAskpassEnvProvider(askpassProvider);
+	// Background reconnects never pass through the /ssh flow: drop the stored
+	// password here so the next connect prompts again instead of failing forever.
+	setAskpassAuthDeniedHandler((remote) => {
+		if (broker.has(remote)) {
+			broker.clear(remote);
+		}
+	});
+
+	/** Asks for a password once and stores it for this remote. */
+	const capturePassword = async (remote: string): Promise<boolean> => {
+		const password = await broker.promptOnce(remote);
+		if (password === undefined) {
+			return false;
+		}
+		broker.passwords.set(remote, password);
+		return true;
+	};
+
 	const readBase = createReadToolDefinition("/");
 	const writeBase = createWriteToolDefinition("/");
 	const editBase = createEditToolDefinition("/");
@@ -298,8 +467,9 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 	const openOrSwitch = async (
 		profile: SshProfile,
 		ctx: ExtensionContext,
-		options: { force?: boolean } = {},
+		options: { force?: boolean; isRetry?: boolean } = {},
 	): Promise<void> => {
+		noteUiCtx(ctx);
 		const existing = manager.find(profile.remote) ?? manager.find(profile.name);
 		try {
 			// A plain /ssh <open-host> only switches; connections are the expensive
@@ -327,8 +497,26 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 				ctx.ui.notify(warning, "warning");
 			}
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
+			const message = sanitizeRemoteText(error instanceof Error ? error.message : String(error));
 			ctx.ui.notify(`SSH session failed: ${message}`, "warning");
+			if (AUTH_DENIED.test(message) && !options.isRetry) {
+				// Key-based auth failed. A stored password is now known-stale; offer
+				// one (WSL cannot prompt mid-auth, so it needs the explicit retry).
+				if (broker.has(profile.remote)) {
+					broker.clear(profile.remote);
+					ctx.ui.notify("Stored password did not work and was cleared from memory.", "warning");
+				}
+				const config = loadSshToolsConfig(process.env, profile.remote);
+				const needsUpfrontPassword = config.transport === "wsl" || config.transport === "wsl-session";
+				if (needsUpfrontPassword && (await capturePassword(profile.remote))) {
+					ctx.ui.notify(`Retrying ${profile.remote} with password authentication…`, "info");
+					await openOrSwitch(profile, ctx, { force: true, isRetry: true });
+					return;
+				}
+				if (!needsUpfrontPassword && broker.canPrompt() && !broker.has(profile.remote)) {
+					ctx.ui.notify(`Reconnect ${profile.remote} (e.g. /ssh ${profile.remote}) to try password login.`, "info");
+				}
+			}
 			const stillActive = manager.active;
 			updateStatus(ctx);
 			if (stillActive) {
@@ -338,12 +526,17 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 	};
 
 	const closeSessions = async (arg: string | undefined, ctx: ExtensionContext): Promise<void> => {
+		noteUiCtx(ctx);
 		let closed;
 		try {
 			closed = await manager.close(arg);
 		} catch (error) {
 			ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 			return;
+		}
+		// Passwords are session-scoped: closing a host drops its secret.
+		for (const session of closed) {
+			broker.clear(session.remote);
 		}
 		if (closed.length === 0) {
 			ctx.ui.notify(arg && arg !== "all" ? `No open SSH session ${JSON.stringify(arg)}` : "SSH mode is already off", "info");
@@ -381,6 +574,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		promptGuidelines: ["Use ssh_read when the task is on the active SSH host instead of the local machine."],
 		parameters: readBase.parameters,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			noteUiCtx(ctx);
 			const session = requireActiveSession();
 			const remotePath = await resolveRemoteFilePath(params.path, session);
 			const tool = createReadToolDefinition(session.remoteCwd, {
@@ -401,6 +595,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		promptGuidelines: ["Use ssh_write only for new files or full rewrites on the active SSH host."],
 		parameters: writeBase.parameters,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			noteUiCtx(ctx);
 			const session = requireActiveSession();
 			const remotePath = await resolveRemoteFilePath(params.path, session);
 			const tool = createWriteToolDefinition(session.remoteCwd, {
@@ -425,6 +620,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		parameters: editBase.parameters,
 		prepareArguments: editBase.prepareArguments,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			noteUiCtx(ctx);
 			const session = requireActiveSession();
 			const localCwd = process.cwd();
 			const transformedParams = {
@@ -446,6 +642,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		promptGuidelines: ["Use ssh_bash when the command must run on the active SSH host rather than locally."],
 		parameters: bashBase.parameters,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			noteUiCtx(ctx);
 			const session = requireActiveSession();
 			const tool = createBashToolDefinition(session.remoteCwd, { operations: createRemoteBashOps(session) });
 			return tool.execute(toolCallId, params, signal, onUpdate, withCwd(ctx, session.remoteCwd));
@@ -478,6 +675,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 			}),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			noteUiCtx(ctx);
 			const host = typeof params?.host === "string" ? params.host : "";
 			const session = manager.switch(host);
 			updateStatus(ctx);
@@ -495,7 +693,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 
 	pi.registerCommand("ssh", {
 		description:
-			"Remote SSH tools: /ssh, /ssh <host>[:/path], /ssh reopen <host>, /ssh status, /ssh off [host|all]. Sessions stay connected; picking a host only switches.",
+			"Remote SSH tools: /ssh, /ssh <host>[:/path], /ssh reopen <host>, /ssh status, /ssh off [host|all]. Sessions stay connected; picking a host only switches. Password login is offered automatically when key auth fails (kept in memory only).",
 		getArgumentCompletions: (prefix) => {
 			const options = [
 				"off",
@@ -507,6 +705,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 			return filtered.length > 0 ? filtered.map((option) => ({ value: option, label: option })) : null;
 		},
 		handler: async (args, ctx) => {
+			noteUiCtx(ctx);
 			const input = args.trim();
 			const profiles = parseSshConfigProfiles();
 
@@ -529,11 +728,14 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 				}
 				const blocks = await Promise.all(
 					sessions.map(async (session) => {
-						const detail = await session.transport.statusDetail(session.remote).catch(() => "");
+						const detail = sanitizeRemoteText(
+							await session.transport.statusDetail(session.remote).catch(() => ""),
+						);
 						return [
 							`${session === active ? "* " : "  "}${session.id} (${session.remote}:${session.remoteCwd})`,
 							`    transport: ${session.transport.label()}`,
 							`    connection: ${session.transport.connectionLine()}${detail ? ` - ${detail}` : ""}`,
+							`    password: ${broker.has(session.remote) ? "set (memory only, cleared on /ssh off)" : "-"}`,
 						].join("\n");
 					}),
 				);
@@ -600,13 +802,20 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 
 	pi.on("session_start", async (_event, ctx) => {
 		await manager.close("all");
+		broker.clearAll();
+		// Park the askpass endpoint between sessions; ensureStarted re-arms it.
+		await broker.stop();
 		disableSshTools(pi);
 		updateStatus(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
-		// Idempotent: release every persistent channel and any multiplexed master.
+		// Idempotent: release every persistent channel and any multiplexed master,
+		// then drop all secrets, the askpass endpoint, and the WSL helpers.
 		await manager.close("all");
+		broker.clearAll();
+		await broker.stop();
+		await removeWslAskpassHelpers().catch(() => {});
 	});
 
 	pi.on("before_agent_start", async (event) => {

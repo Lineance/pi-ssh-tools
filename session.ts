@@ -66,7 +66,15 @@ export type SessionDeps = {
 export const defaultSessionDeps: SessionDeps = {
 	loadConfig: (remote) => loadSshToolsConfig(process.env, remote),
 	resolveCwd: async (profile, transport) => {
-		const { stdout } = await transport.exec(profile.remote, "pwd");
+		// Mux transports resolve ssh's own exit-255 failures instead of throwing;
+		// without this check an auth failure would silently open a session with
+		// an empty cwd instead of surfacing "Permission denied" to the caller.
+		const { stdout, exitCode, stderr } = await transport.exec(profile.remote, "pwd");
+		if (exitCode !== 0) {
+			const detail =
+				stderr.toString("utf8").trim() || stdout.toString("utf8").trim() || `pwd exited ${exitCode}`;
+			throw new Error(`Could not resolve the remote working directory: ${detail.split("\n")[0]}`);
+		}
 		return stdout.toString("utf8").trim();
 	},
 	createTransport,
@@ -79,6 +87,9 @@ export class SshSessionManager {
 	// per-session state. Two profiles pointing at one host share the session.
 	private readonly sessions = new Map<string, SshSession>();
 	private activeSession: SshSession | null = null;
+	/** In-flight opens per remote: concurrent /ssh for one host share a result
+	 * instead of racing two transports (the loser would leak a live connection). */
+	private readonly opening = new Map<string, Promise<{ session: SshSession; created: boolean }>>();
 
 	constructor(private readonly deps: SessionDeps = defaultSessionDeps) {}
 
@@ -101,6 +112,16 @@ export class SshSessionManager {
 	 * its transport, cwd, and identity in that case.
 	 */
 	async open(profile: SshProfile): Promise<{ session: SshSession; created: boolean }> {
+		const inflight = this.opening.get(profile.remote);
+		if (inflight) {
+			return inflight;
+		}
+		const promise = this.doOpen(profile).finally(() => this.opening.delete(profile.remote));
+		this.opening.set(profile.remote, promise);
+		return promise;
+	}
+
+	private async doOpen(profile: SshProfile): Promise<{ session: SshSession; created: boolean }> {
 		assertSafeRemote(profile.remote);
 		const config = this.deps.loadConfig(profile.remote);
 		const transport = this.deps.createTransport(config);

@@ -98,6 +98,79 @@ stdin redirected from a file. Consequences:
   failing fast instead of hammering the host; idle sessions send a `:` probe
   every `serverAliveInterval` seconds so a dead channel is noticed early.
 
+## Password login
+
+Key-based auth is strongly recommended, but hosts that only offer password
+authentication are supported. Passwords are **memory-only**: they are never
+written to disk, never placed in command-line arguments, and never exposed to
+the ssh environment.
+
+**How it works**
+
+- `/ssh <host>` first tries your keys/agent as usual. When ssh then asks for a
+  password, a masked input dialog appears in the TUI (`*` echo), the answer is
+  kept in memory for that session, and later reconnects reuse it silently.
+- Only password-shaped prompts are cached: a key passphrase typed into the
+  same dialog is relayed to ssh but never stored as the host's login password.
+- If a stored password stops working (auth failure, including background
+  reconnects), it is dropped automatically and the next connect prompts again.
+- `/ssh status` shows `password: set (memory only)` — the secret itself is
+  never displayed.
+- `/ssh off [host|all]` and new pi sessions drop stored passwords.
+- A stored password that stops working is cleared automatically on the next
+  auth failure, so the next connect prompts again.
+
+**Mechanism and security**
+
+The system ssh client is fed credentials through an `SSH_ASKPASS` helper, the
+same mechanism VS Code Remote-SSH uses (plus a capability-token check the
+extension adds on top):
+
+- The extension runs a local HTTP endpoint on a per-process named pipe
+  (Windows) or a `chmod 600` unix socket under the user's private temp dir
+  (POSIX). Each request must present a per-session HMAC token; anything else
+  is rejected.
+- When ssh needs a password it runs the helper, which relays the request over
+  that endpoint and prints the answer for ssh. The password exists only in
+  process memory and briefly in the pipe — not in argv, not in ssh's
+  environment, and not in any file.
+- The Windows askpass runner deliberately does not forward the prompt text:
+  cmd.exe re-parses command lines with its own quoting rules, so a
+  server-controlled prompt could smuggle commands. Prompt display therefore
+  falls back to the session remote id on Windows; POSIX forwards the prompt
+  safely (`"$@"`) and shows the parsed user@host.
+- Armed connections set `NumberOfPasswordPrompts=1`, so one wrong password
+  fails fast instead of retrying (and tripping fail2ban) across automatic
+  reconnects.
+- Prompt text from the server is parsed and re-rendered with a conservative
+  charset; server diagnostics reaching TUI notifications are stripped of
+  terminal escape sequences. Neither path echoes server-controlled text raw.
+- On WSL transports the ssh client runs inside WSL and cannot reach the
+  Windows-side endpoint, so the password is forwarded via `WSLENV` to a
+  helper inside a fresh `mktemp -d` 0700 directory in the WSL filesystem
+  (no fixed, predictable path). The password appears in the `wsl.exe`
+  process environment (readable by the same user only) — this is the
+  documented trade-off for WSL; the pipe transports above avoid it. Helper
+  directories are removed on session shutdown.
+
+Notes and limits:
+
+- Windows needs an OpenSSH client that supports `SSH_ASKPASS_REQUIRE`
+  (Win32-OpenSSH ≥ 8.6, shipped with Windows 11; Windows 10's in-box 8.1
+  works through the legacy no-tty+`DISPLAY` path). If the client is too old,
+  password auth simply never engages and ssh fails with its usual
+  `Permission denied`.
+- With password auth armed, encrypted SSH keys can also prompt for their
+  passphrase through the same dialog. The typed characters are echoed as
+  `*`, so the password length is visible while typing — the usual
+  terminal-app trade-off.
+- `accept-new` host-key handling still applies: the first connection to a
+  host auto-trusts its key. Because a man-in-the-middle could steal a typed
+  password (not just your session), prefer importing known hosts into
+  `~/.ssh/known_hosts` first when using passwords (the dialog hints at this).
+- Headless/RPC pi sessions have no TUI, so password auth stays disarmed
+  there; run `/ssh <host>` interactively once instead.
+
 ## Multiple sessions
 
 Sessions are keyed by remote host and stay connected while you work on another
@@ -140,15 +213,16 @@ dependencies.
 Requires Node ≥ 22 on the machine running pi.
 
 ```bash
-npm test                                   # 73 unit/integration tests (channel protocol, transports, sessions, /ssh)
+npm test                                   # 93 unit/integration tests (channel protocol, transports, sessions, /ssh, askpass)
 node scripts/verify-session.mjs <host>     # real host: per-call latency + connection count
 node scripts/verify-mux.mjs <host>         # ControlMaster transports
 node scripts/bench-channel.mjs Ubuntu-24.04  # wsl.exe per call vs persistent channel
 ```
 
-Requirements for `ssh-session`: `bash` and `base64` on the remote host, key-based
-(non-interactive) auth. On Windows the built-in OpenSSH client (`ssh.exe`) is
-enough — WSL is not needed.
+Requirements for `ssh-session`: `bash` and `base64` on the remote host.
+Key-based (non-interactive) auth is recommended; password login is available
+interactively as described above. On Windows the built-in OpenSSH client
+(`ssh.exe`) is enough — WSL is not needed.
 
 ## License
 

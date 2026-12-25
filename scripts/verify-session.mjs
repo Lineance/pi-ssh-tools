@@ -10,7 +10,7 @@ import { loadExtensionModule } from "../test/loader.mjs";
 
 const mod = await loadExtensionModule();
 const { PersistChannel } = await import("../channel.ts");
-const { buildSessionInvocation, loadSshToolsConfig } = mod;
+const { buildSessionInvocation, loadSshToolsConfig, shellQuote } = mod;
 
 const target = process.argv[2];
 if (!target) {
@@ -59,7 +59,7 @@ try {
 		process.exit(1);
 	}
 	if (remoteDirArg) {
-		await timed("cd", `cd ${JSON.stringify(remoteDirArg)} && pwd`);
+		await timed("cd", `cd ${shellQuote(remoteDirArg)} && pwd`);
 	}
 	const samples = [];
 	for (let i = 0; i < 5; i++) samples.push((await timed(`echo #${i + 1}`, "echo hi")).ms);

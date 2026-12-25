@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { CHANNEL_LOOP, PersistChannel } from "./channel.ts";
+import { buildWslPasswordSpawnEnv, WSL_ASKPASS_HELPER_SCRIPT } from "./askpass.ts";
 
 export type TransportKind = "native" | "wsl" | "ssh-session" | "wsl-session";
 
@@ -54,7 +55,62 @@ export type TransportExecOptions = {
 	signal?: AbortSignal;
 	onStdoutData?: (data: Buffer) => void;
 	timeoutSeconds?: number;
+	/**
+	 * Extra environment for this spawn (merged over process.env). Callers must
+	 * only pass askpass env from the broker; it is never logged or persisted.
+	 */
+	env?: NodeJS.ProcessEnv;
 };
+
+/**
+ * Provides per-spawn askpass environment. Set by the extension entry point;
+ * returning undefined means password authentication stays unavailable for
+ * this spawn (BatchMode behavior is unchanged). Errors are swallowed to
+ * undefined so provider failures can never leak into spawn arguments or logs.
+ */
+export type AskpassEnvProvider = (
+	remote: string,
+	config: SshToolsConfig,
+) => Promise<NodeJS.ProcessEnv | undefined>;
+
+let askpassEnvProvider: AskpassEnvProvider | undefined;
+
+export function setAskpassEnvProvider(provider: AskpassEnvProvider | undefined): void {
+	askpassEnvProvider = provider;
+}
+
+/**
+ * Notified when a password-armed spawn fails with ssh's auth-denied signature
+ * (exit 255 + "Permission denied"), including background reconnects that never
+ * pass through the /ssh command flow. The extension uses this to drop the
+ * stale cached password for that remote.
+ */
+export type AskpassAuthDeniedHandler = (remote: string) => void;
+
+let askpassAuthDeniedHandler: AskpassAuthDeniedHandler | undefined;
+
+export function setAskpassAuthDeniedHandler(handler: AskpassAuthDeniedHandler | undefined): void {
+	askpassAuthDeniedHandler = handler;
+}
+
+function noteAskpassAuthDenied(remote: string): void {
+	try {
+		askpassAuthDeniedHandler?.(remote);
+	} catch {
+		// handler errors must never break the transport error path
+	}
+}
+
+async function resolveAskpassEnv(
+	remote: string,
+	config: SshToolsConfig,
+): Promise<NodeJS.ProcessEnv | undefined> {
+	try {
+		return (await askpassEnvProvider?.(remote, config)) ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 const SSH_TOOLS_CONFIG_PATH = join(homedir(), ".pi", "ssh-tools.json");
 
@@ -300,12 +356,17 @@ function sshMuxArgs(config: SshToolsConfig): string[] {
 	];
 }
 
-function sshCommonArgs(config: SshToolsConfig): string[] {
+function sshCommonArgs(config: SshToolsConfig, passwordAuth = false): string[] {
 	const args: string[] = [];
 	if (config.connectTimeout > 0) {
 		args.push("-o", `ConnectTimeout=${config.connectTimeout}`);
 	}
-	if (config.batchMode) {
+	if (passwordAuth) {
+		// Askpass answers over a pipe, never a TTY, so BatchMode must stay off.
+		// One prompt per connection: a wrong password fails fast instead of
+		// hammering the host (fail2ban) across automatic reconnects.
+		args.push("-o", "NumberOfPasswordPrompts=1");
+	} else if (config.batchMode) {
 		args.push("-o", "BatchMode=yes");
 	}
 	if (config.acceptNewHostKey) {
@@ -329,8 +390,13 @@ function sshKeepAliveArgs(config: SshToolsConfig): string[] {
 	return args;
 }
 
-export function buildSshInvocation(remote: string, command: string, config: SshToolsConfig): SshInvocation {
-	const sshArgs = [...sshMuxArgs(config), ...sshCommonArgs(config), remote, command];
+export function buildSshInvocation(
+	remote: string,
+	command: string,
+	config: SshToolsConfig,
+	passwordAuth = false,
+): SshInvocation {
+	const sshArgs = [...sshMuxArgs(config), ...sshCommonArgs(config, passwordAuth), remote, command];
 	if (config.transport === "wsl") {
 		return { program: "wsl.exe", args: [...transportPrefix(config), config.sshBinary, ...sshArgs] };
 	}
@@ -367,7 +433,11 @@ function buildTransportExecInvocation(argv: string[], config: SshToolsConfig): S
  * are bash-only flags; other shells get none, or the bootstrap would die on an
  * unknown option. Commands themselves always run under bash (see CHANNEL_LOOP).
  */
-export function buildSessionInvocation(remote: string, config: SshToolsConfig): SshInvocation {
+export function buildSessionInvocation(
+	remote: string,
+	config: SshToolsConfig,
+	passwordAuth = false,
+): SshInvocation {
 	const loopB64 = Buffer.from(CHANNEL_LOOP).toString("base64");
 	const dir = config.sessionDir;
 	const shellName = config.sessionShell.split("/").pop() ?? config.sessionShell;
@@ -379,7 +449,13 @@ export function buildSessionInvocation(remote: string, config: SshToolsConfig): 
 		` && printf %s ${loopB64} | base64 -d > "$d/loop.sh"` +
 		` && chmod 600 -- "$d/loop.sh"` +
 		` && exec ${config.sessionShell}${shellFlags} "$d/loop.sh"`;
-	const sshArgs = ["-T", ...sshCommonArgs(config), ...sshKeepAliveArgs(config), remote, remoteCommand];
+	const sshArgs = [
+		"-T",
+		...sshCommonArgs(config, passwordAuth),
+		...sshKeepAliveArgs(config),
+		remote,
+		remoteCommand,
+	];
 	if (config.transport === "wsl-session") {
 		return { program: "wsl.exe", args: [...transportPrefix(config), config.sshBinary, ...sshArgs] };
 	}
@@ -392,7 +468,11 @@ export function shellQuote(value: string): string {
 
 export function runSpawn(program: string, args: string[], options: TransportExecOptions = {}): Promise<ExecResult> {
 	const { promise, resolve, reject } = Promise.withResolvers<ExecResult>();
-	const child = spawn(program, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+	const child = spawn(program, args, {
+		stdio: ["pipe", "pipe", "pipe"],
+		windowsHide: true,
+		env: options.env ? { ...process.env, ...options.env } : undefined,
+	});
 	const stdoutChunks: Buffer[] = [];
 	const stderrChunks: Buffer[] = [];
 	let timedOut = false;
@@ -472,6 +552,76 @@ export function assertSafeRemote(remote: string): void {
 	if (!SAFE_REMOTE.test(remote)) {
 		throw new Error(`Refusing SSH target ${JSON.stringify(remote)}: unsupported characters.`);
 	}
+}
+
+/**
+ * Installs the askpass helper inside the WSL filesystem and returns its path.
+ *
+ * The helper lands in a fresh `mktemp -d` directory (0700, owned by the WSL
+ * user): a fixed, predictable path under sticky /tmp would let other local
+ * users pre-create the file (or a symlink) and intercept the forwarded
+ * password. One install per (distro, process); sessions re-use the returned
+ * path until `removeWslAskpassHelpers` cleans up. Returns null on failure.
+ */
+const wslAskpassHelpers = new Map<string, { dir: string; helperPath: string; config: SshToolsConfig }>();
+const WSL_HELPER_INSTALL_SCRIPT =
+	'umask 077; d=$(mktemp -d /tmp/pi-ssh-askpass.XXXXXXXX) || exit 1; '
+	+ 'cat > "$d/helper.sh" && chmod 700 "$d/helper.sh" && printf %s "$d/helper.sh"';
+const WSL_HELPER_PATH_PATTERN = /^\/tmp\/pi-ssh-askpass\.[A-Za-z0-9]{1,32}\/helper\.sh$/;
+
+export async function ensureWslAskpassHelper(config: SshToolsConfig): Promise<string | null> {
+	if (config.transport !== "wsl" && config.transport !== "wsl-session") {
+		return null;
+	}
+	const key = config.wslDistro ?? "";
+	const existing = wslAskpassHelpers.get(key);
+	if (existing) {
+		return existing.helperPath;
+	}
+	const { program, args } = buildTransportExecInvocation(["sh", "-c", WSL_HELPER_INSTALL_SCRIPT], config);
+	try {
+		const { stdout, exitCode } = await runSpawn(program, args, {
+			stdin: WSL_ASKPASS_HELPER_SCRIPT,
+			timeoutSeconds: 15,
+		});
+		const helperPath = stdout.toString("utf8").trim();
+		if (exitCode !== 0 || !WSL_HELPER_PATH_PATTERN.test(helperPath)) {
+			return null;
+		}
+		wslAskpassHelpers.set(key, {
+			dir: helperPath.slice(0, helperPath.lastIndexOf("/")),
+			helperPath,
+			config,
+		});
+		return helperPath;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Removes every WSL askpass helper installed by this process (best effort).
+ * Called on session shutdown so the mechanism does not stay armed forever.
+ */
+export async function removeWslAskpassHelpers(): Promise<void> {
+	const installs = [...wslAskpassHelpers.values()];
+	wslAskpassHelpers.clear();
+	for (const install of installs) {
+		try {
+			const { program, args } = buildTransportExecInvocation(
+				["sh", "-c", 'rm -rf -- "$1"', "sh", install.dir],
+				install.config,
+			);
+			await runSpawn(program, args, { timeoutSeconds: 15 });
+		} catch {
+			// best effort
+		}
+	}
+}
+
+/** Builds the wsl.exe spawn env that forwards the password via WSLENV. */
+export function buildWslAskpassEnv(password: string, helperPath: string): NodeJS.ProcessEnv {
+	return buildWslPasswordSpawnEnv(password, helperPath);
 }
 
 async function ensureControlDir(config: SshToolsConfig): Promise<void> {
@@ -562,6 +712,8 @@ export class SessionTransport implements Transport {
 	readonly multiplex = false;
 	private channel: PersistChannel | null = null;
 	private channelRemote: string | null = null;
+	/** Remote whose current channel was spawned with askpass env armed. */
+	private armedRemote: string | null = null;
 	private lastError: string | null = null;
 	private connectionsTotal = 0;
 	private failures = 0;
@@ -624,6 +776,14 @@ export class SessionTransport implements Transport {
 			this.retryNotBefore = 0;
 			return result;
 		} catch (error) {
+			// A password-armed channel that died with ssh's auth-denied signature
+			// means the stored password is stale — drop it so the next connect
+			// prompts again (covers background reconnects, not just /ssh).
+			const message = error instanceof Error ? error.message : String(error);
+			if (this.armedRemote === remote && /Permission denied/.test(message)) {
+				noteAskpassAuthDenied(remote);
+				this.armedRemote = null;
+			}
 			// A channel that died between requests (its close event may still be
 			// in flight) fails the command before it ever ran: replacing the
 			// channel and retrying once cannot duplicate side effects.
@@ -662,7 +822,7 @@ export class SessionTransport implements Transport {
 		command: string,
 		options: TransportExecOptions,
 	): Promise<ExecResult> {
-		const channel = this.ensureChannel(remote);
+		const channel = await this.ensureChannel(remote);
 		return channel.exec(command, options);
 	}
 
@@ -672,6 +832,7 @@ export class SessionTransport implements Transport {
 		this.channel?.close();
 		this.channel = null;
 		this.channelRemote = null;
+		this.armedRemote = null;
 		return hadChannel ? "ssh session closed" : null;
 	}
 
@@ -684,15 +845,22 @@ export class SessionTransport implements Transport {
 		return this.channel !== null && this.channelRemote === remote && this.channel.alive;
 	}
 
-	private ensureChannel(remote: string): PersistChannel {
+	private async ensureChannel(remote: string): Promise<PersistChannel> {
 		if (this.isChannelAlive(remote)) {
 			return this.channel!;
 		}
 		this.channel?.close();
+		// Password authentication arms per spawn: the provider decides (no
+		// UI/cache → undefined → BatchMode behavior unchanged). Its result never
+		// enters logs or args.
+		const askpassEnv = await resolveAskpassEnv(remote, this.config);
+		this.armedRemote = askpassEnv !== undefined ? remote : null;
+		const passwordAuth = askpassEnv !== undefined;
 		const invocation =
-			this.options?.invocation?.(remote, this.config) ?? buildSessionInvocation(remote, this.config);
+			this.options?.invocation?.(remote, this.config, passwordAuth) ??
+			buildSessionInvocation(remote, this.config, passwordAuth);
 		this.channel = new PersistChannel(
-			{ program: invocation.program, args: invocation.args, label: remote },
+			{ program: invocation.program, args: invocation.args, label: remote, env: askpassEnv },
 			(line) => {
 				this.lastError = line;
 			},
@@ -738,7 +906,10 @@ export class SessionTransport implements Transport {
 		}
 		this.probing = true;
 		try {
-			await this.exec(remote, ":");
+			// A bounded probe: a TCP black hole must not wedge the heartbeat chain
+			// (probing would stay true and all later probes would be skipped).
+			const probeTimeout = Math.max(5, Math.ceil(this.config.serverAliveInterval / 2));
+			await this.exec(remote, ":", { timeoutSeconds: probeTimeout });
 		} catch {
 			// Probe failure already armed the reconnect backoff.
 		} finally {
@@ -829,18 +1000,30 @@ export class MuxTransport implements Transport {
 				`SSH transport to ${remote} is reconnecting (last error: ${this.lastError ?? "unknown"}); retry in ${Math.ceil((this.retryNotBefore - Date.now()) / 1000)}s`,
 			);
 		}
-		const { program, args } = buildSshInvocation(remote, command, this.config);
+		// A live mux master already carries the authentication: arming askpass
+		// (and re-installing the WSL helper) per command is pointless there.
+		const needsAuth = !(this.multiplex && this.masterAlive);
+		const askpassEnv = needsAuth ? await resolveAskpassEnv(remote, this.config) : undefined;
+		const { program, args } = buildSshInvocation(remote, command, this.config, askpassEnv !== undefined);
 		try {
-			const result = await runSpawn(program, args, options);
+			const result = await runSpawn(program, args, { ...options, env: askpassEnv ?? options.env });
 			// ssh reports its own failures (auth, unreachable, refused) with 255 —
 			// always accompanied by a stderr diagnostic. A silent exit 255 is a
 			// remote command's own choice, not a connection failure.
 			if (result.exitCode === 255 && result.stderr.length > 0) {
 				this.lastError = result.stderr.toString("utf8").trim().split("\n")[0] || "ssh exit 255";
+				if (askpassEnv !== undefined && /Permission denied/.test(result.stderr.toString("utf8"))) {
+					noteAskpassAuthDenied(remote);
+				}
 				this.noteFailure();
 			} else {
 				this.failures = 0;
 				this.retryNotBefore = 0;
+				// A successful command proves the master exists: either it was
+				// already alive or this call created it.
+				if (this.multiplex && result.exitCode === 0) {
+					this.masterAlive = true;
+				}
 			}
 			return result;
 		} catch (error) {
@@ -883,7 +1066,7 @@ export function createTransport(config: SshToolsConfig, options?: SessionTranspo
 
 export type SessionTransportOptions = {
 	/** Test seam: override the bootstrap invocation (defaults to buildSessionInvocation). */
-	invocation?: (remote: string, config: SshToolsConfig) => SshInvocation;
+	invocation?: (remote: string, config: SshToolsConfig, passwordAuth: boolean) => SshInvocation;
 	/** Called after health probes and state changes, for status UI refreshes. */
 	onHealth?: () => void;
 };

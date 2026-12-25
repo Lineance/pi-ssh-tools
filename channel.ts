@@ -108,6 +108,12 @@ export type ChannelSpec = {
 	program: string;
 	args: string[];
 	label: string;
+	/**
+	 * Extra environment for the ssh process (merged over process.env); used for
+	 * askpass. Never logged. The password itself travels through the askpass
+	 * pipe at auth time, not through this object (WSL forwards via WSLENV).
+	 */
+	env?: NodeJS.ProcessEnv;
 };
 
 type Pending = {
@@ -172,6 +178,7 @@ export class PersistChannel {
 		const child = spawn(this.spec.program, this.spec.args, {
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
+			env: this.spec.env ? { ...process.env, ...this.spec.env } : undefined,
 		});
 		this.child = child;
 		this.buf = Buffer.alloc(0);

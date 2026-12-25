@@ -10,7 +10,7 @@
 import { spawn } from "node:child_process";
 import { loadExtensionModule } from "../test/loader.mjs";
 
-const { buildSshControlInvocation, buildSshInvocation, loadSshToolsConfig } = await loadExtensionModule();
+const { buildSshControlInvocation, buildSshInvocation, loadSshToolsConfig, shellQuote } = await loadExtensionModule();
 
 const host = process.argv[2];
 const remoteDir = process.argv[3];
@@ -21,7 +21,7 @@ if (!host) {
 
 const config = loadSshToolsConfig();
 const remote = remoteDir ? `${host}` : host;
-const command = remoteDir ? `cd ${JSON.stringify(remoteDir)} && pwd` : "pwd";
+const command = remoteDir ? `cd ${shellQuote(remoteDir)} && pwd` : "pwd";
 
 function run(invocation) {
 	return new Promise((resolve) => {
