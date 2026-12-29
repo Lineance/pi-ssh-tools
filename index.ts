@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, posix, relative, sep } from "node:path";
+import { spawn } from "node:child_process";
 import { Type } from "typebox";
 import {
 	assertSafeRemote,
@@ -34,7 +35,7 @@ import {
 	type ReadOperations,
 	type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Box, Container, Input, Spacer, Text } from "@earendil-works/pi-tui";
 
 // Public API re-exports: scripts and tests consume these through the extension module.
 export {
@@ -102,11 +103,12 @@ function sanitizeRemoteText(text: string): string {
 type PasswordUiContext = {
 	hasUI?: boolean;
 	ui: {
+		confirm?: (title: string, message: string, opts?: { blockedKind?: string }) => Promise<boolean>;
 		custom?: (
 			factory: (
 				tui: { requestRender(force?: boolean): void },
-				theme: { fg(color: string, text: string): string },
-				keybindings: unknown,
+				theme: { fg(color: string, text: string): string; bg(color: string, text: string): string },
+				keybindings: { matches(data: string, keybinding: string): boolean },
 				done: (result: string | undefined) => void,
 			) => unknown,
 			options?: { overlay?: boolean; blocked?: { kind: string; message: string } },
@@ -115,54 +117,105 @@ type PasswordUiContext = {
 };
 
 /**
- * Masked password prompt built on ctx.ui.custom: renders asterisks instead of
- * the typed characters (the stock input() dialog would echo them). Enter
- * submits, Esc/Ctrl+C cancels, multi-character input (paste) is accepted.
+ * Input with the typed characters rendered as asterisks. The mask preserves
+ * the value's length, so Input's own cursor and horizontal-scroll math stay
+ * exact; getValue() still returns the real characters.
  */
-async function promptPasswordMasked(uiCtx: PasswordUiContext, title: string): Promise<string | undefined> {
+class MaskedInput extends Input {
+	render(width: number): readonly string[] {
+		// Input keeps value/cursor private; at runtime they are plain fields and
+		// the swap is scoped to this render call.
+		const internal = this as unknown as { value: string; cursor: number };
+		const realValue = internal.value;
+		const realCursor = internal.cursor;
+		internal.value = "*".repeat(realValue.length);
+		try {
+			return super.render(width);
+		} finally {
+			internal.value = realValue;
+			internal.cursor = realCursor;
+		}
+	}
+}
+
+/**
+ * Native-style password dialog, mirroring pi's own ExtensionInputComponent:
+ * a Container whose `focused` setter propagates focus into the inner Input
+ * (without it the TUI focus never reaches the text field), wrapped in a Box
+ * so the dialog has the pending background color like task tools.
+ */
+class PasswordDialog extends Container {
+	private readonly input: Input;
+	private readonly theme: { fg(color: string, text: string): string; bg(color: string, text: string): string };
+	private readonly title: string;
+	private _focused = false;
+	keybindings: { matches(data: string, keybinding: string): boolean } | undefined;
+	onDone: (value: string | undefined) => void = () => {};
+
+	constructor(
+		title: string,
+		theme: { fg(color: string, text: string): string; bg(color: string, text: string): string },
+	) {
+		super();
+		this.title = title;
+		this.theme = theme;
+		this.input = new MaskedInput({ placeholder: "password" });
+		const box = new Box(1, 1, (text) => theme.bg("toolPendingBg", text));
+		box.addChild(new Text(theme.fg("accent", title), 0, 0));
+		box.addChild(new Spacer(1));
+		box.addChild(this.input);
+		this.addChild(box);
+	}
+
+	/** Called by the overlay host when this component gets keyboard focus. */
+	get focused(): boolean {
+		return this._focused;
+	}
+
+	set focused(value: boolean) {
+		this._focused = value;
+		this.input.focused = value;
+	}
+
+	private submit(): void {
+		const value = this.input.getValue();
+		if (value.length > 0) {
+			this.onDone(value);
+		}
+	}
+
+	handleInput(data: string): void {
+		const kb = this.keybindings;
+		if (kb?.matches(data, "tui.select.confirm") || data === "\r" || data === "\n") {
+			this.submit();
+			return;
+		}
+		if (kb?.matches(data, "tui.select.cancel") || data === "\x1b" || data === "\x03") {
+			this.onDone(undefined);
+			return;
+		}
+		this.input.handleInput(data);
+	}
+}
+
+/**
+ * Masked password prompt built on ctx.ui.custom with native dialog structure
+ * (see PasswordDialog). Empty input + Enter does not submit; Esc/Ctrl+C cancel.
+ */
+async function promptPasswordMasked(
+	uiCtx: PasswordUiContext,
+	title: string,
+): Promise<string | undefined> {
 	const custom = uiCtx.ui.custom;
 	if (!custom) {
 		return undefined;
 	}
 	return custom(
-		(tui, theme, _keybindings, done) => {
-			let value = "";
-			return {
-				render(_width: number): readonly string[] {
-					const masked = "*".repeat(value.length);
-					return [
-						theme.fg("accent", title),
-						theme.fg("toolTitle", `> ${masked}`) + theme.fg("muted", "_"),
-						theme.fg("muted", "Enter to submit · Esc to cancel · first connect trusts the host key (accept-new)"),
-					];
-				},
-				handleInput(data: string): void {
-					if (data === "\r" || data === "\n") {
-						if (value.length > 0) {
-							done(value);
-						}
-						return;
-					}
-					if (data === "\x1b" || data === "\x03") {
-						done(undefined);
-						return;
-					}
-					if (data === "\x7f" || data === "\b") {
-						value = value.slice(0, -1);
-						tui.requestRender();
-						return;
-					}
-					if (data.startsWith("\x1b")) {
-						// Arrow keys and friends: ignored.
-						return;
-					}
-					const printable = [...data].filter((ch) => ch >= " " && ch !== "\x7f").join("");
-					if (printable) {
-						value += printable;
-						tui.requestRender();
-					}
-				},
-			};
+		(_tui, theme, keybindings, done) => {
+			const dialog = new PasswordDialog(title, theme);
+			dialog.keybindings = keybindings;
+			dialog.onDone = done;
+			return dialog;
 		},
 		{ overlay: true, blocked: { kind: "question", message: title } },
 	);
@@ -171,6 +224,44 @@ async function promptPasswordMasked(uiCtx: PasswordUiContext, title: string): Pr
 function passwordPromptTitle(remote: string, user?: string, host?: string): string {
 	const target = user && host ? `${user}@${host}` : host ?? user ?? remote;
 	return `SSH password — ${target}`;
+}
+
+/** Hosts whose first-trust confirmation was already answered this session. */
+const firstTrustConfirmed = new Set<string>();
+
+/**
+ * True when the host key is already in ~/.ssh/known_hosts (exact-hostname
+ * check via ssh-keygen -F). Fail-open: a missing or failing ssh-keygen must
+ * not lock the user out of password auth.
+ */
+async function isHostKeyKnown(host: string): Promise<boolean> {
+	try {
+		const result = await execFileP("ssh-keygen", ["-F", host], { timeout: 8000 });
+		return result.exitCode === 0 && /found/i.test(result.stdout);
+	} catch {
+		return true;
+	}
+}
+
+function execFileP(
+	file: string,
+	args: string[],
+	opts: { timeout: number },
+): Promise<{ exitCode: number | null; stdout: string }> {
+	return new Promise((resolve, reject) => {
+		const child = spawn(file, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+		const chunks: Buffer[] = [];
+		const timer = setTimeout(() => child.kill(), opts.timeout);
+		child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
+		child.on("error", (error) => {
+			clearTimeout(timer);
+			reject(error);
+		});
+		child.on("close", (exitCode) => {
+			clearTimeout(timer);
+			resolve({ exitCode, stdout: Buffer.concat(chunks).toString("utf8") });
+		});
+	});
 }
 
 function normalizeRemoteDir(path: string): string {
@@ -400,6 +491,20 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		prompt: async ({ remote, user, host }) => {
 			if (!uiCtx) {
 				return undefined;
+			}
+			// First connection to a host auto-trusts its key (accept-new); with a
+			// password on the line that is worth one explicit confirmation. The
+			// hostname comes from ssh's own prompt, so this matches known_hosts
+			// exactly (WSL has no prompt text and keeps the old behavior).
+			if (host && !firstTrustConfirmed.has(host) && !(await isHostKeyKnown(host))) {
+				const ok = await uiCtx.ui.confirm?.(
+					`First connection to ${host}`,
+					"Its host key is not in known_hosts and will be trusted (accept-new). Continue with password authentication?",
+				);
+				if (!ok) {
+					return undefined;
+				}
+				firstTrustConfirmed.add(host);
 			}
 			return promptPasswordMasked(uiCtx, passwordPromptTitle(remote, user, host));
 		},

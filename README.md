@@ -108,8 +108,9 @@ the ssh environment.
 **How it works**
 
 - `/ssh <host>` first tries your keys/agent as usual. When ssh then asks for a
-  password, a masked input dialog appears in the TUI (`*` echo), the answer is
-  kept in memory for that session, and later reconnects reuse it silently.
+  password, a native-style masked dialog opens (pending-task background,
+  `*` echo), the answer is kept in memory for that session, and later
+  reconnects reuse it silently.
 - Only password-shaped prompts are cached: a key passphrase typed into the
   same dialog is relayed to ssh but never stored as the host's login password.
 - If a stored password stops working (auth failure, including background
@@ -164,10 +165,11 @@ Notes and limits:
   passphrase through the same dialog. The typed characters are echoed as
   `*`, so the password length is visible while typing — the usual
   terminal-app trade-off.
-- `accept-new` host-key handling still applies: the first connection to a
-  host auto-trusts its key. Because a man-in-the-middle could steal a typed
-  password (not just your session), prefer importing known hosts into
-  `~/.ssh/known_hosts` first when using passwords (the dialog hints at this).
+- First connection to a host auto-trusts its key (`accept-new`). Because a
+  man-in-the-middle could steal a typed password (not just your session),
+  pipe transports check `known_hosts` before asking for a password and show
+  one confirmation dialog for unknown hosts (declining cancels the auth).
+  WSL transports have no prompt text and skip this check.
 - Headless/RPC pi sessions have no TUI, so password auth stays disarmed
   there; run `/ssh <host>` interactively once instead.
 
