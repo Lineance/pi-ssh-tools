@@ -73,7 +73,6 @@ function fakeDeps() {
 				executed: [],
 				label: () => "ssh-session",
 				connectionLine: () => "session channel not started",
-				statusMarker: () => " [sess]",
 				promptNote: () => "session note",
 				prepare: async () => {
 					transport.prepared += 1;
@@ -172,9 +171,9 @@ test("/ssh <host> opens a session, enables tools, and reports the connection", a
 	assert.match(notice.message, /hostA \(\/home\/hostA\)/);
 	assert.match(notice.message, /via ssh-session/);
 	assert.ok(deps.transports[0].prepared >= 1, "transport prepared");
-	// status bar lists the session
+	// status bar lists the session (plain id:/cwd, no markers)
 	const status = [...ctx.statuses.values()][0];
-	assert.match(status, /\* hostA:\/home\/hostA \[sess\]/);
+	assert.equal(status, "hostA:/home/hostA");
 });
 
 test("ssh_read executes the injected read ops against the active session", async () => {

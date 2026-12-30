@@ -199,8 +199,9 @@ one — switching never tears down connections.
 /ssh off all             # close everything
 ```
 
-The status bar shows `* id:/cwd [sess]` for the active session and
-`id:/cwd [sess-]` for idle ones; `[mux]`/`[mux-]` mark ControlMaster transports.
+The status bar shows one plain `id:/cwd` entry per session, in the same style
+as other pi extensions: the active session is rendered in accent color, idle
+ones dimmed — no markers. `/ssh status` has the full connection detail.
 
 ## Platforms
 

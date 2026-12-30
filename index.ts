@@ -561,11 +561,15 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 			ctx.ui.setStatus(SSH_STATUS_KEY, undefined);
 			return;
 		}
-		const parts = sessions.map(
-			(session) =>
-				`${session === manager.active ? "* " : ""}${session.id}:${session.remoteCwd}${session.transport.statusMarker()}`,
-		);
-		ctx.ui.setStatus(SSH_STATUS_KEY, ctx.ui.theme.fg("accent", parts.join(" | ")));
+		// Plain id:/cwd entries in the gate/proxy status style; color carries the
+		// state: active session in accent, idle ones dimmed.
+		const parts = sessions.map((session) => {
+			const text = `${session.id}:${session.remoteCwd}`;
+			return session === manager.active
+				? ctx.ui.theme.fg("accent", text)
+				: ctx.ui.theme.fg("dim", text);
+		});
+		ctx.ui.setStatus(SSH_STATUS_KEY, parts.join(" | "));
 	};
 
 	/** Opens the host (or refreshes the open session), then makes it active. */

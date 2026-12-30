@@ -692,8 +692,6 @@ export interface Transport {
 	label(): string;
 	/** Human description of the connection state. */
 	connectionLine(): string;
-	/** Status-bar suffix, e.g. " [sess]" or "". */
-	statusMarker(): string;
 	/** One-time setup before the first command (mux: create the control dir). */
 	prepare(): Promise<void>;
 	/** Extra diagnostics for /ssh status. */
@@ -751,10 +749,6 @@ export class SessionTransport implements Transport {
 		const state = this.channel.alive ? "alive" : "down";
 		const detail = this.lastError && !this.channel.alive ? ` (${this.lastError})` : "";
 		return `session channel ${state}, ${this.channel.connections} connection(s)${detail}`;
-	}
-
-	statusMarker(): string {
-		return this.channel?.alive ? " [sess]" : " [sess-]";
 	}
 
 	async prepare(): Promise<void> {}
@@ -958,13 +952,6 @@ export class MuxTransport implements Transport {
 		return this.masterAlive
 			? `mux master alive (${this.config.controlPath})`
 			: `mux armed, no master yet (${this.config.controlPath})`;
-	}
-
-	statusMarker(): string {
-		if (!this.multiplex) {
-			return "";
-		}
-		return this.masterAlive ? " [mux]" : " [mux-]";
 	}
 
 	async prepare(): Promise<void> {

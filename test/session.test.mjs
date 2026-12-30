@@ -42,7 +42,6 @@ function fakeDeps() {
 				executed: [],
 				label: () => "ssh-session",
 				connectionLine: () => "session channel not started",
-				statusMarker: () => " [sess]",
 				promptNote: () => "note",
 				prepare: async () => {
 					transport.prepared += 1;
