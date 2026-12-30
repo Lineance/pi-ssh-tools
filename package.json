@@ -1,6 +1,6 @@
 {
   "name": "@laboon85/pi-ssh-tools",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "SSH tools for pi: one persistent command channel per host, multiple hosts at once, native and WSL transports with optional ControlMaster muxing on Windows, Linux, and macOS.",
   "type": "module",
   "keywords": [
