@@ -5,8 +5,9 @@
 //
 // Runs the same remote command twice through the configured transport, then asks
 // the master socket whether both calls shared one connection, prints the timing,
-// and closes the master again. Requires the host to be reachable non-interactively
-// (keys + known_hosts) from the WSL/ssh client selected in ~/.pi/ssh-tools.json.
+// and closes the master again. Requires the native transport (ControlMaster) and
+// the host to be reachable non-interactively (keys + known_hosts) from the ssh
+// client selected in ~/.pi/ssh-tools.json.
 import { spawn } from "node:child_process";
 import { loadExtensionModule } from "../test/loader.mjs";
 

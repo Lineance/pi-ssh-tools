@@ -7,8 +7,7 @@ const mod = await loadExtensionModule();
 const { buildSessionInvocation, buildSshControlInvocation, buildSshInvocation, normalizeTargetArg, parseSshToolsConfig } = mod;
 
 const baseConfig = {
-	transport: "wsl",
-	wslDistro: "Ubuntu-24.04",
+	transport: "native",
 	sshBinary: "ssh",
 	multiplex: true,
 	controlPath: "/tmp/pi-ssh-mux/%C",
@@ -21,16 +20,10 @@ const baseConfig = {
 	warnings: [],
 };
 
-test("wsl transport wraps ssh through wsl.exe --exec", () => {
+test("native transport calls ssh directly", () => {
 	const call = buildSshInvocation("ppu", "pwd", baseConfig);
-	assert.equal(call.program, "wsl.exe");
-	assert.deepEqual(call.args.slice(0, 5), ["-d", "Ubuntu-24.04", "--exec", "ssh", "-o"]);
+	assert.equal(call.program, "ssh");
 	assert.deepEqual(call.args.slice(-2), ["ppu", "pwd"]);
-});
-
-test("wsl transport omits -d when no distro is configured", () => {
-	const call = buildSshInvocation("ppu", "pwd", { ...baseConfig, wslDistro: undefined });
-	assert.deepEqual(call.args.slice(0, 3), ["--exec", "ssh", "-o"]);
 });
 
 test("multiplexing passes one control socket per host", () => {
@@ -58,28 +51,58 @@ test("native transport calls ssh directly", () => {
 
 test("control operations pass -O and the same ControlPath", () => {
 	const check = buildSshControlInvocation("ppu", "check", baseConfig);
-	assert.deepEqual(check.args.slice(0, 6), ["-d", "Ubuntu-24.04", "--exec", "ssh", "-O", "check"]);
-	assert.ok(check.args.includes("ControlPath=/tmp/pi-ssh-mux/%C"));
+	assert.equal(check.program, "ssh");
+	assert.deepEqual(check.args.slice(0, 4), ["-O", "check", "-o", "ControlPath=/tmp/pi-ssh-mux/%C"]);
 	assert.equal(check.args.at(-1), "ppu");
-	assert.equal(buildSshControlInvocation("ppu", "exit", baseConfig).args[5], "exit");
+	assert.equal(buildSshControlInvocation("ppu", "exit", baseConfig).args[1], "exit");
 });
 
-test("env overrides select transport and mux", () => {
+test("env override selects native transport and mux", () => {
 	const native = parseSshToolsConfig({}, { PI_SSH_TRANSPORT: "native", PI_SSH_MUX: "0" });
 	assert.equal(native.transport, "native");
 	assert.equal(native.multiplex, false);
+});
 
+test("removed wsl transport maps to wsl-session and warns", () => {
 	const wsl = parseSshToolsConfig({}, { PI_SSH_TRANSPORT: "wsl", PI_SSH_WSL_DISTRO: "Debian", PI_SSH_MUX: "1" });
-	if (wsl.transport === "wsl") {
-		assert.equal(wsl.wslDistro, "Debian");
-		assert.equal(wsl.multiplex, true);
-		assert.equal(wsl.controlPath, "/tmp/pi-ssh-mux/%C");
+	assert.ok(
+		wsl.warnings.some((w) => /transport "wsl" was removed; using wsl-session/.test(w)),
+		"removed transport surfaces a migration warning",
+	);
+	if (process.platform === "win32") {
+		assert.equal(wsl.transport, "wsl-session");
+		assert.equal(wsl.wslDistro, "Debian", "wslDistro survives the migration");
+	} else {
+		assert.equal(wsl.transport, "ssh-session", "off Windows the wsl.exe guard falls back");
 	}
+	assert.equal(wsl.multiplex, false, "the wsl-session fallback never multiplexes");
 
 	const custom = parseSshToolsConfig({}, { PI_SSH_TRANSPORT: "wsl", PI_SSH_CONTROL_PATH: "/run/x/%C" });
-	if (custom.transport === "wsl") {
-		assert.equal(custom.controlPath, "/run/x/%C");
+	assert.equal(custom.controlPath, "/run/x/%C");
+});
+
+test("legacy transport aliases warn and resolve to ssh-session", () => {
+	for (const alias of ["auto", "session"]) {
+		const config = parseSshToolsConfig({ transport: alias }, {});
+		assert.equal(config.transport, "ssh-session", `alias ${alias} still selects the default`);
+		assert.ok(
+			config.warnings.some((w) => new RegExp(`transport "${alias}" is a legacy alias`).test(w)),
+			`alias ${alias} surfaces a warning`,
+		);
 	}
+	// An unset transport stays silent: it is the default, not a legacy alias.
+	const unset = parseSshToolsConfig({}, {});
+	assert.equal(unset.transport, "ssh-session");
+	assert.equal(unset.warnings.length, 0);
+	const emptyEnv = parseSshToolsConfig({}, { PI_SSH_TRANSPORT: "" });
+	assert.equal(emptyEnv.transport, "ssh-session");
+	assert.equal(emptyEnv.warnings.length, 0);
+});
+
+test("unknown transport values warn and use ssh-session", () => {
+	const config = parseSshToolsConfig({ transport: "telnet" }, {});
+	assert.equal(config.transport, "ssh-session");
+	assert.ok(config.warnings.some((w) => /unknown transport "telnet"/.test(w)));
 });
 
 test("auto transport uses one long-lived ssh session", () => {
@@ -251,9 +274,9 @@ test("host overrides: pinned keys ignore env; unpinned keys still honor env", ()
 	assert.equal(pinned.controlPath, "/ pinned", "unpinned key still reads env");
 	const unpinned = parseSshToolsConfig(raw, { PI_SSH_TRANSPORT: "wsl" }, "other");
 	if (process.platform === "win32") {
-		assert.equal(unpinned.transport, "wsl", "env beats global when no host entry");
+		assert.equal(unpinned.transport, "wsl-session", "env beats global when no host entry");
 	} else {
-		// wsl requires wsl.exe: off Windows the transport falls back by design.
+		// wsl (now wsl-session) requires wsl.exe: off Windows the transport falls back by design.
 		assert.equal(unpinned.transport, "ssh-session", "wsl falls back off Windows");
 	}
 });

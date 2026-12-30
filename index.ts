@@ -510,7 +510,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		},
 	});
 	const askpassProvider: AskpassEnvProvider = async (remote, config) => {
-		if (config.transport === "wsl" || config.transport === "wsl-session") {
+		if (config.transport === "wsl-session") {
 			const password = broker.wslPassword(remote);
 			if (password === null) {
 				return undefined;
@@ -612,7 +612,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 					ctx.ui.notify("Stored password did not work and was cleared from memory.", "warning");
 				}
 				const config = loadSshToolsConfig(process.env, profile.remote);
-				const needsUpfrontPassword = config.transport === "wsl" || config.transport === "wsl-session";
+				const needsUpfrontPassword = config.transport === "wsl-session";
 				if (needsUpfrontPassword && (await capturePassword(profile.remote))) {
 					ctx.ui.notify(`Retrying ${profile.remote} with password authentication…`, "info");
 					await openOrSwitch(profile, ctx, { force: true, isRetry: true });

@@ -1,10 +1,10 @@
 // Transport layer: config resolution, ssh invocation builders, and the Transport
 // abstraction that unifies session-channel transports (ssh-session / wsl-session)
-// with one-shot transports (native / wsl, optionally ControlMaster-multiplexed).
+// with the one-shot native transport (optionally ControlMaster-multiplexed).
 //
-// Everything here is platform neutral: wsl transports are only selectable on
-// Windows (wsl.exe probe) and fall back to ssh-session elsewhere, while native
-// transports work on any POSIX system as well as Windows without muxing.
+// Everything here is platform neutral: wsl-session is only selectable on
+// Windows (wsl.exe probe) and falls back to ssh-session elsewhere, while native
+// works on any POSIX system as well as Windows without muxing.
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -12,7 +12,7 @@ import { join, sep } from "node:path";
 import { CHANNEL_LOOP, PersistChannel } from "./channel.ts";
 import { buildWslPasswordSpawnEnv, WSL_ASKPASS_HELPER_SCRIPT } from "./askpass.ts";
 
-export type TransportKind = "native" | "wsl" | "ssh-session" | "wsl-session";
+export type TransportKind = "native" | "ssh-session" | "wsl-session";
 
 export type SshToolsConfig = {
 	transport: TransportKind;
@@ -133,7 +133,7 @@ const KNOWN_RAW_KEYS: Record<string, true> = {
 };
 
 function defaultControlPath(transport: TransportKind): string {
-	return transport === "wsl" || transport === "wsl-session"
+	return transport === "wsl-session"
 		? "/tmp/pi-ssh-mux/%C"
 		: join(tmpdir(), "pi-ssh-mux", "%C").split(sep).join("/");
 }
@@ -244,24 +244,32 @@ export function parseSshToolsConfig(
 	const wslExe = join(env.SystemRoot ?? "C:\\Windows", "System32", "wsl.exe");
 	const wslAvailable = process.platform === "win32" && existsSync(wslExe);
 	const envTransport = pinned("transport") ? undefined : env.PI_SSH_TRANSPORT;
-	const requested = String(envTransport ?? merged.transport ?? "auto").toLowerCase();
+	const requested = String(envTransport ?? merged.transport ?? "ssh-session").toLowerCase();
 
 	let transport: TransportKind;
-	if (requested === "wsl") {
-		transport = "wsl";
+	if (requested === "") {
+		// An empty value behaves like unset: the ssh-session default, silently.
+		transport = "ssh-session";
 	} else if (requested === "native") {
 		transport = "native";
 	} else if (requested === "wsl-session") {
 		transport = "wsl-session";
-	} else if (requested === "ssh-session" || requested === "session" || requested === "auto" || requested === "") {
-		// auto: one long-lived ssh shell per host. One TCP connection for the whole
-		// session, a few milliseconds per command, no Windows multiplexing needed.
+	} else if (requested === "ssh-session") {
 		transport = "ssh-session";
+	} else if (requested === "auto" || requested === "session") {
+		// Legacy aliases from before ssh-session became the only long-lived mode.
+		transport = "ssh-session";
+		warnings.push(`transport "${requested}" is a legacy alias; using ssh-session`);
+	} else if (requested === "wsl") {
+		// The one-shot WSL transport was removed: wsl-session provides the same
+		// one-connection model without a wsl.exe spawn per command.
+		transport = "wsl-session";
+		warnings.push(`transport "wsl" was removed; using wsl-session`);
 	} else {
 		transport = "ssh-session";
 		warnings.push(`unknown transport "${requested}"; using ssh-session`);
 	}
-	if (transport === "wsl" || transport === "wsl-session") {
+	if (transport === "wsl-session") {
 		if (!wslAvailable) {
 			warnings.push("transport requires wsl.exe which was not found; using ssh-session");
 			transport = "ssh-session";
@@ -279,7 +287,7 @@ export function parseSshToolsConfig(
 	if (multiplex && transport === "native" && process.platform === "win32") {
 		multiplex = false;
 		warnings.push(
-			"native Windows OpenSSH has no ControlMaster support; multiplexing disabled (use transport=ssh-session or wsl)",
+			"native Windows OpenSSH has no ControlMaster support; multiplexing disabled (use transport=ssh-session or wsl-session)",
 		);
 	}
 
@@ -332,7 +340,7 @@ export function parseSshToolsConfig(
 }
 
 function transportPrefix(config: SshToolsConfig): string[] {
-	if (config.transport !== "wsl" && config.transport !== "wsl-session") {
+	if (config.transport !== "wsl-session") {
 		return [];
 	}
 	return config.wslDistro ? ["-d", config.wslDistro, "--exec"] : ["--exec"];
@@ -390,6 +398,7 @@ function sshKeepAliveArgs(config: SshToolsConfig): string[] {
 	return args;
 }
 
+/** One ssh process per command; only the native one-shot transport uses this. */
 export function buildSshInvocation(
 	remote: string,
 	command: string,
@@ -397,9 +406,6 @@ export function buildSshInvocation(
 	passwordAuth = false,
 ): SshInvocation {
 	const sshArgs = [...sshMuxArgs(config), ...sshCommonArgs(config, passwordAuth), remote, command];
-	if (config.transport === "wsl") {
-		return { program: "wsl.exe", args: [...transportPrefix(config), config.sshBinary, ...sshArgs] };
-	}
 	return { program: config.sshBinary, args: sshArgs };
 }
 
@@ -409,14 +415,11 @@ export function buildSshControlInvocation(
 	config: SshToolsConfig,
 ): SshInvocation {
 	const sshArgs = ["-O", op, "-o", `ControlPath=${config.controlPath}`, remote];
-	if (config.transport === "wsl") {
-		return { program: "wsl.exe", args: [...transportPrefix(config), config.sshBinary, ...sshArgs] };
-	}
 	return { program: config.sshBinary, args: sshArgs };
 }
 
 function buildTransportExecInvocation(argv: string[], config: SshToolsConfig): SshInvocation {
-	if (config.transport === "wsl" || config.transport === "wsl-session") {
+	if (config.transport === "wsl-session") {
 		return { program: "wsl.exe", args: [...transportPrefix(config), ...argv] };
 	}
 	return { program: argv[0], args: argv.slice(1) };
@@ -570,7 +573,7 @@ const WSL_HELPER_INSTALL_SCRIPT =
 const WSL_HELPER_PATH_PATTERN = /^\/tmp\/pi-ssh-askpass\.[A-Za-z0-9]{1,32}\/helper\.sh$/;
 
 export async function ensureWslAskpassHelper(config: SshToolsConfig): Promise<string | null> {
-	if (config.transport !== "wsl" && config.transport !== "wsl-session") {
+	if (config.transport !== "wsl-session") {
 		return null;
 	}
 	const key = config.wslDistro ?? "";
@@ -685,7 +688,7 @@ export interface Transport {
 	readonly kind: TransportKind;
 	readonly isSession: boolean;
 	readonly multiplex: boolean;
-	/** Short display name, e.g. "ssh-session" or "wsl:Ubuntu-24.04". */
+	/** Short display name, e.g. "ssh-session" or "wsl-session:Ubuntu-24.04". */
 	label(): string;
 	/** Human description of the connection state. */
 	connectionLine(): string;
@@ -930,7 +933,7 @@ export class SessionTransport implements Transport {
  * silently otherwise and ssh re-establishes it on the next call.
  */
 export class MuxTransport implements Transport {
-	readonly kind: Extract<TransportKind, "native" | "wsl">;
+	readonly kind: "native";
 	readonly isSession = false;
 	readonly multiplex: boolean;
 	private masterAlive = false;
@@ -940,14 +943,11 @@ export class MuxTransport implements Transport {
 	private lastError: string | null = null;
 
 	constructor(private readonly config: SshToolsConfig) {
-		this.kind = config.transport as MuxTransport["kind"];
+		this.kind = "native";
 		this.multiplex = config.multiplex;
 	}
 
 	label(): string {
-		if (this.kind === "wsl") {
-			return this.config.wslDistro ? `wsl:${this.config.wslDistro}` : "wsl";
-		}
 		return "native ssh";
 	}
 

@@ -18,12 +18,15 @@ configurable, with **one long-lived SSH session as the default**:
 | --- | --- | --- |
 | `ssh-session` (default) | **1 for the whole session** | ~2–10 ms (pipe write + remote fork) |
 | `wsl-session` | 1 for the whole session | ~12 ms + wsl.exe only at connect |
-| `wsl` | 1 via ControlMaster | ~340 ms (`wsl.exe` spawn) + mux client |
 | `native` | 1 via ControlMaster (POSIX only) | ~1 ssh client fork + mux |
 | `native` + `multiplex:false` | **1 per call** (upstream behaviour) | handshake every call |
 
 `native` multiplexing is unavailable on Windows: the Windows OpenSSH client cannot
-create unix control sockets, which is why the MUX transports route through WSL.
+create unix control sockets. On Windows use `ssh-session` or `wsl-session` instead.
+The former one-shot `wsl` transport (ControlMaster through a per-call `wsl.exe`
+spawn) was removed: `wsl-session` provides the same one-connection model at a
+fraction of the per-call cost, and old configs with `"transport": "wsl"` now
+resolve to `wsl-session` with a migration warning.
 
 ## Configuration
 
@@ -58,7 +61,7 @@ Targets accept bracketed IPv6: `/ssh [2001:db8::1]:/remote/dir`.
   "transport": "ssh-session",
   "hosts": {
     "router":        { "transport": "ssh-session" },
-    "legacy*":       { "transport": "wsl", "wslDistro": "Ubuntu-24.04" },
+    "legacy*":       { "transport": "wsl-session", "wslDistro": "Ubuntu-24.04" },
     "[2001:db8::1]": { "multiplex": false },
     "*":             { "connectTimeout": 5 }
   }
@@ -73,7 +76,7 @@ Matched overrides are announced in the session warnings, and unknown option
 names inside a `hosts` entry are reported as warnings.
 
 Environment overrides: `PI_SSH_TRANSPORT`, `PI_SSH_WSL_DISTRO`,
-`PI_SSH_CONTROL_PATH`, `PI_SSH_MUX=0|1`.
+`PI_SSH_CONTROL_PATH`, `PI_SSH_MUX=0|1` (only affects the `native` transport).
 
 ## How the session channel works
 
@@ -203,7 +206,7 @@ The status bar shows `* id:/cwd [sess]` for the active session and
 
 | platform        | transports available                        |
 | --------------- | ------------------------------------------- |
-| Windows         | `ssh-session`, `wsl-session`¹, `wsl`¹, `native` (no mux) |
+| Windows         | `ssh-session`, `wsl-session`¹, `native` (no mux) |
 | Linux / macOS   | `ssh-session`, `native` (mux via ControlMaster) |
 
 ¹ requires `wsl.exe`; requesting them elsewhere falls back to `ssh-session`
@@ -215,10 +218,9 @@ dependencies.
 Requires Node ≥ 22 on the machine running pi.
 
 ```bash
-npm test                                   # 93 unit/integration tests (channel protocol, transports, sessions, /ssh, askpass)
+npm test                                   # unit/integration tests (channel protocol, transports, sessions, /ssh, askpass)
 node scripts/verify-session.mjs <host>     # real host: per-call latency + connection count
-node scripts/verify-mux.mjs <host>         # ControlMaster transports
-node scripts/bench-channel.mjs Ubuntu-24.04  # wsl.exe per call vs persistent channel
+node scripts/verify-mux.mjs <host>         # native ControlMaster multiplexing
 ```
 
 Requirements for `ssh-session`: `bash` and `base64` on the remote host.
