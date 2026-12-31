@@ -81,8 +81,8 @@ function fakeDeps() {
 					transport.prepared += 1;
 				},
 				statusDetail: async () => "",
-				exec: async (remote, command) => {
-					transport.executed.push({ remote, command });
+				exec: async (remote, command, options) => {
+					transport.executed.push({ remote, command, stdin: options?.stdin });
 					return { stdout: Buffer.from(`cwd-of-${remote}\n`), stderr: Buffer.alloc(0), exitCode: 0 };
 				},
 				dispose: async () => {
@@ -112,7 +112,7 @@ test("registers the six ssh tools and the /ssh command", () => {
 		"ssh_switch",
 	]);
 	assert.ok(pi.commands.has("ssh"));
-	for (const event of ["session_start", "session_shutdown", "before_agent_start"]) {
+	for (const event of ["session_start", "session_shutdown", "context"]) {
 		assert.ok(pi.handlers.has(event), `missing ${event} handler`);
 	}
 });
@@ -160,12 +160,12 @@ test("/ssh off is a no-op when already off", async () => {
 	assert.match(ctx.notices.at(-1).message, /already off/);
 });
 
-test("system prompt stays empty without sessions", async () => {
+test("context adds nothing without sessions", async () => {
 	const pi = fakePi();
 	sshToolsExtension(pi);
 	const ctx = fakeCtx();
 	await pi.handlers.get("session_start")({}, ctx);
-	assert.equal(await pi.handlers.get("before_agent_start")({ systemPrompt: "base" }), undefined);
+	assert.equal(await pi.handlers.get("context")({ messages: [] }), undefined);
 });
 
 test("/ssh <host> opens a session and reports the connection", async () => {
@@ -219,16 +219,48 @@ test("ssh_connect opens a host and reports the active session", async () => {
 	assert.equal(deps.transports.length, 1);
 });
 
-test("before_agent_start records the active session as a structured section", async () => {
+test("context injects the active session as a trailing system message", async () => {
 	const deps = fakeDeps();
 	const pi = fakePi();
 	sshToolsExtension(pi, deps);
 	await pi.commands.get("ssh").handler("hostA", fakeCtx());
-	const event = { systemPrompt: "base", systemPromptOptions: { sections: {} } };
-	const result = await pi.handlers.get("before_agent_start")(event);
+	const event = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+	const result = await pi.handlers.get("context")(event);
+	assert.equal(result.messages.length, 2);
+	const note = result.messages.at(-1);
+	assert.equal(note.role, "system");
+	assert.match(note.content, /SSH active session: hostA \(hostA, cwd \/home\/hostA\)/);
+});
+
+test("context message points at the active session after a switch", async () => {
+	const pi = fakePi();
+	sshToolsExtension(pi, fakeDeps());
+	await pi.commands.get("ssh").handler("hostA", fakeCtx());
+	await pi.commands.get("ssh").handler("hostB", fakeCtx());
+	const result = await pi.handlers.get("context")({ messages: [] });
+	assert.match(result.messages.at(-1).content, /SSH active session: hostB/);
+});
+
+test("context stays quiet when no session is open", async () => {
+	const pi = fakePi();
+	sshToolsExtension(pi, fakeDeps());
+	await pi.commands.get("ssh").handler("hostA", fakeCtx());
+	await pi.commands.get("ssh").handler("off", fakeCtx());
+	const result = await pi.handlers.get("context")({ messages: [{ role: "user", content: "hi", timestamp: 1 }] });
 	assert.equal(result, undefined);
-	assert.match(event.systemPromptOptions.sections.ssh, /SSH active session: hostA/);
-	assert.match(event.systemPromptOptions.sections.ssh, /local read\/write\/edit\/bash stay local/);
+});
+
+test("ssh_connect applies cwd in place without reopening the transport", async () => {
+	const deps = fakeDeps();
+	const pi = fakePi();
+	sshToolsExtension(pi, deps);
+	await pi.tools.get("ssh_connect").execute("id", { host: "hostA", cwd: "/var/log" }, undefined, undefined, fakeCtx());
+	assert.equal(deps.transports.length, 1, "no transport rebuild for a directory change");
+	await pi.tools
+		.get("ssh_bash")
+		.execute("id2", { command: "tail -n 5 x.log" }, undefined, undefined, fakeCtx());
+	const script = deps.transports[0].executed.at(-1).stdin ?? "";
+	assert.ok(script.startsWith("cd '/var/log'"), `expected cd prefix, got: ${script}`);
 });
 
 test("ssh_edit maps relative and absolute paths onto quoted remote commands", async () => {
@@ -332,16 +364,15 @@ test("session_shutdown closes every session", async () => {
 	assert.equal(deps.transports.filter((t) => t.disposed === 1).length, 2);
 });
 
-test("system prompt section lists all sessions and marks the active one", async () => {
+test("context message tracks the session across close and reopen", async () => {
 	const pi = fakePi();
 	sshToolsExtension(pi, fakeDeps());
 	await pi.commands.get("ssh").handler("hostA", fakeCtx());
+	const first = await pi.handlers.get("context")({ messages: [] });
+	assert.match(first.messages.at(-1).content, /SSH active session: hostA/);
+	await pi.commands.get("ssh").handler("off", fakeCtx());
+	assert.equal(await pi.handlers.get("context")({ messages: [] }), undefined);
 	await pi.commands.get("ssh").handler("hostB", fakeCtx());
-	const event = { systemPrompt: "base", systemPromptOptions: { sections: {} } };
-	const result = await pi.handlers.get("before_agent_start")(event);
-	assert.equal(result, undefined);
-	const section = event.systemPromptOptions.sections.ssh;
-	assert.match(section, /SSH active session: hostB/);
-	assert.match(section, /Other open sessions: hostA/);
-	assert.match(section, /ssh_switch/);
+	const second = await pi.handlers.get("context")({ messages: [] });
+	assert.match(second.messages.at(-1).content, /SSH active session: hostB/);
 });

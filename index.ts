@@ -569,7 +569,12 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		try {
 			// A plain /ssh <open-host> only switches; connections are the expensive
 			// resource. /ssh reopen <host> replaces the transport to apply new config.
-			if (existing && !options.force && !profile.cwd?.trim()) {
+			if (existing && !options.force) {
+				// cwd is session bookkeeping, not connection state: apply it in place
+				// instead of paying a transport rebuild to change directories.
+				if (profile.cwd?.trim()) {
+					existing.remoteCwd = profile.cwd;
+				}
 				const session = manager.switch(existing.remote);
 				updateStatus(ctx);
 				ctx.ui.notify(
@@ -665,16 +670,20 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		parameters: Type.Object({
 			host: Type.String({ description: "Host from ~/.ssh/config (name or user@host)" }),
 			cwd: Type.Optional(
-				Type.String({ description: "Remote working directory; providing it reopens the session there" }),
+				Type.String({ description: "Absolute remote working directory; applied in place when already connected" }),
 			),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			noteUiCtx(ctx);
-			const target = params.cwd ? `${params.host}:${params.cwd}` : params.host;
-			await openOrSwitch(normalizeTargetArg(target, parseSshConfigProfiles()), ctx);
+			const profile = normalizeTargetArg(params.cwd ? `${params.host}:${params.cwd}` : params.host, parseSshConfigProfiles());
+			await openOrSwitch(profile, ctx);
 			const session = manager.active;
-			if (!session) {
-				throw new Error("Connect failed; no active SSH session. Ask the user to run /ssh <host>.");
+			// openOrSwitch swallows connect errors and keeps the previous session:
+			// verify the request actually landed on the requested host.
+			if (!session || session.remote !== profile.remote) {
+				throw new Error(
+					`Connect to ${profile.remote} failed${session ? `; still on ${session.id} (${session.remote})` : ""}. Ask the user to run /ssh ${profile.remote}.`,
+				);
 			}
 			return {
 				content: [
@@ -926,19 +935,23 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		await removeWslAskpassHelpers().catch(() => {});
 	});
 
-	pi.on("before_agent_start", async (event) => {
-		const sessions = manager.list();
-		if (sessions.length === 0) {
-			return;
+	// Session state rides as an appended system message, not a system-prompt
+	// section: append-only suffixes keep the provider prefix cache intact, and
+	// every turn re-states the truth so nothing depends on message persistence.
+	pi.on("context", async (event) => {
+		const active = manager.active;
+		if (!active) {
+			return undefined;
 		}
-		const active = manager.active!;
-		const others = sessions.filter((session) => session !== active).map((session) => session.id);
-		event.systemPromptOptions.sections.ssh = [
-			`SSH active session: ${active.id} (${active.remote}, cwd ${active.remoteCwd}).`,
-			others.length > 0 ? `Other open sessions: ${others.join(", ")}; ssh_switch to change.` : "",
-			"ssh_read/ssh_write/ssh_edit/ssh_bash operate on this session; local read/write/edit/bash stay local.",
-		]
-			.filter(Boolean)
-			.join(" ");
+		return {
+			messages: [
+				...event.messages,
+				{
+					role: "system" as const,
+					content: `SSH active session: ${active.id} (${active.remote}, cwd ${active.remoteCwd})`,
+					timestamp: Date.now(),
+				},
+			],
+		};
 	});
 }

@@ -28,10 +28,10 @@ const RUNNERS: Record<string, (ops: Record<string, (...args: unknown[]) => unkno
 		await ops.access(args.path);
 		return ops.readFile(args.path);
 	},
-	bash: (ops, args) => ops.exec(args.command ?? "true", ".", { onData: () => {} }),
+	bash: (ops, args, cwd) => ops.exec(args.command ?? "true", cwd ?? ".", { onData: () => {} }),
 };
 
-const definition = (label: string) => (_cwd: string, options?: ToolOptions) => ({
+const definition = (label: string) => (baseCwd: string, options?: ToolOptions) => ({
 	parameters: {},
 	prepareArguments: (args: unknown) => args,
 	execute: async (_id: string, args: Record<string, unknown>) => {
@@ -42,7 +42,9 @@ const definition = (label: string) => (_cwd: string, options?: ToolOptions) => (
 			if (!runner) {
 				throw new Error(`no ops runner for ${label}`);
 			}
-			output = JSON.stringify(await runner(operations, args));
+			// The real tool resolves the spawn cwd as ctx.cwd || baseCwd; the
+			// extension always supplies ctx.cwd via withCwd, so pass the base.
+			output = JSON.stringify(await runner(operations, args, baseCwd));
 		}
 		return { content: [{ type: "text", text: output }] };
 	},

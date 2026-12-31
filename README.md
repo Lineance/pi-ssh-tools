@@ -188,8 +188,15 @@ one — switching never tears down connections.
   is open.
 - The model can connect itself with the `ssh_connect` tool
   (`{ "host": "<host from ~/.ssh/config>" }`) and switch mid-turn with
-  `ssh_switch` (`{ "host": "<id>" }`). Interactive-password hosts still need a
-  human `/ssh <host>` once.
+  `ssh_switch` (`{ "host": "<id>" }`). Password-protected hosts trigger the
+  same askpass dialog as `/ssh`; a stored password is offered automatically.
+- Changing directories is bookkeeping, not a reconnection:
+  `ssh_connect { host, cwd }` (or `/ssh <host>:/dir`) applies the new working
+  directory in place; `/ssh reopen` remains the way to re-resolve config.
+- While a session is open, each turn carries a small trailing system message
+  stating the active session (host + cwd) — appended to the conversation, so
+  the provider prompt prefix stays cache-stable. No SSH content is added to
+  the system prompt itself.
 - `transport` (and every other option) is snapshotted per session at open time.
   Apply config edits to a running session with `/ssh reopen <host>`.
 
