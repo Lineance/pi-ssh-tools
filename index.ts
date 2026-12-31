@@ -80,7 +80,6 @@ export type {
 } from "./transport.ts";
 
 const SSH_STATUS_KEY = "ssh-tools";
-const SSH_TOOL_NAMES = ["ssh_read", "ssh_write", "ssh_edit", "ssh_bash", "ssh_switch"] as const;
 const SSH_CONFIG_PATH = join(homedir(), ".ssh", "config");
 
 /** ssh's auth-failure marker; the only signal that a stored password is stale. */
@@ -458,19 +457,6 @@ function createRemoteBashOps(session: SshSession): BashOperations {
 	};
 }
 
-function enableSshTools(pi: ExtensionAPI) {
-	const next = new Set(pi.getActiveTools());
-	for (const name of SSH_TOOL_NAMES) {
-		next.add(name);
-	}
-	pi.setActiveTools(Array.from(next));
-}
-
-function disableSshTools(pi: ExtensionAPI) {
-	const next = pi.getActiveTools().filter((name) => !SSH_TOOL_NAMES.includes(name as (typeof SSH_TOOL_NAMES)[number]));
-	pi.setActiveTools(next);
-}
-
 export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = defaultSessionDeps) {
 	const manager = new SshSessionManager(deps);
 
@@ -550,7 +536,7 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 	const requireActiveSession = (): SshSession => {
 		const session = manager.active;
 		if (!session) {
-			throw new Error("SSH mode is off. Use /ssh <host> first.");
+			throw new Error("SSH mode is off. Call ssh_connect with a host from ~/.ssh/config, or ask the user to run /ssh <host>.");
 		}
 		return session;
 	};
@@ -593,7 +579,6 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 				return;
 			}
 			const { session, created } = await manager.open(profile);
-			enableSshTools(pi);
 			// Prime the master check so the connection line is accurate immediately.
 			await session.transport.statusDetail(session.remote).catch(() => {});
 			updateStatus(ctx);
@@ -657,9 +642,6 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 				ctx.ui.notify(`active session: ${active.id} (${active.remoteCwd})`, "info");
 			}
 		}
-		if (!manager.active) {
-			disableSshTools(pi);
-		}
 		updateStatus(ctx);
 	};
 
@@ -675,12 +657,40 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 	};
 
 	pi.registerTool({
+		name: "ssh_connect",
+		label: "ssh_connect",
+		description:
+			"Connect to an SSH host and make it the active session for the ssh_* tools. Resolves hosts from ~/.ssh/config; an already-open host is only switched to. Interactive-password hosts may need the user to run /ssh <host>.",
+		promptSnippet: "Connect to an SSH host for the ssh_* tools",
+		parameters: Type.Object({
+			host: Type.String({ description: "Host from ~/.ssh/config (name or user@host)" }),
+			cwd: Type.Optional(
+				Type.String({ description: "Remote working directory; providing it reopens the session there" }),
+			),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			noteUiCtx(ctx);
+			const target = params.cwd ? `${params.host}:${params.cwd}` : params.host;
+			await openOrSwitch(normalizeTargetArg(target, parseSshConfigProfiles()), ctx);
+			const session = manager.active;
+			if (!session) {
+				throw new Error("Connect failed; no active SSH session. Ask the user to run /ssh <host>.");
+			}
+			return {
+				content: [
+					{ type: "text", text: `Active SSH session: ${session.id} (${session.remote}, cwd ${session.remoteCwd})` },
+				],
+			};
+		},
+		renderCall: renderCallFor("ssh_connect", "host"),
+	});
+
+	pi.registerTool({
 		name: "ssh_read",
 		label: "ssh_read",
 		description:
 			"Read a file on the active SSH host. Relative paths are resolved against the active remote working directory.",
 		promptSnippet: "Read file contents on the active SSH host",
-		promptGuidelines: ["Use ssh_read when the task is on the active SSH host instead of the local machine."],
 		parameters: readBase.parameters,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			noteUiCtx(ctx);
@@ -701,7 +711,6 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		description:
 			"Write a text file on the active SSH host. Relative paths are resolved against the active remote working directory.",
 		promptSnippet: "Create or overwrite files on the active SSH host",
-		promptGuidelines: ["Use ssh_write only for new files or full rewrites on the active SSH host."],
 		parameters: writeBase.parameters,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			noteUiCtx(ctx);
@@ -722,10 +731,6 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		description:
 			"Edit a file on the active SSH host using exact text replacement. Relative paths are resolved against the active remote working directory.",
 		promptSnippet: "Make precise file edits on the active SSH host",
-		promptGuidelines: [
-			"Use ssh_edit for precise remote changes.",
-			"Each edits[].oldText must match exactly on the remote file.",
-		],
 		parameters: editBase.parameters,
 		prepareArguments: editBase.prepareArguments,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -748,7 +753,6 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		label: "ssh_bash",
 		description: "Execute a bash command on the active SSH host in the active remote working directory.",
 		promptSnippet: "Execute bash commands on the active SSH host",
-		promptGuidelines: ["Use ssh_bash when the command must run on the active SSH host rather than locally."],
 		parameters: bashBase.parameters,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			noteUiCtx(ctx);
@@ -774,10 +778,6 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		description:
 			"Switch the active SSH session to another open session (see /ssh status for the list). The new session keeps running tools until switched again.",
 		promptSnippet: "Change which open SSH session the ssh_* tools operate on",
-		promptGuidelines: [
-			"Use ssh_switch to move between hosts that are already connected.",
-			"After switching, ssh_read/ssh_write/ssh_edit/ssh_bash target the new host.",
-		],
 		parameters: Type.Object({
 			host: Type.String({
 				description: "Session id (or remote) of an open SSH session, e.g. from /ssh status.",
@@ -914,7 +914,6 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		broker.clearAll();
 		// Park the askpass endpoint between sessions; ensureStarted re-arms it.
 		await broker.stop();
-		disableSshTools(pi);
 		updateStatus(ctx);
 	});
 
@@ -933,14 +932,13 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 			return;
 		}
 		const active = manager.active!;
-		const lines = sessions.map(
-			(session) =>
-				`${session === active ? "* " : "  "}${session.id} — ${session.remote}, cwd ${session.remoteCwd}, transport ${session.transport.label()}: ${session.transport.promptNote()}`,
-		);
-		return {
-			systemPrompt:
-				event.systemPrompt +
-				`\n\nSSH mode is active for this turn.\nActive session: ${active.id} (${active.remote}, working directory ${active.remoteCwd})\nOpen sessions:\n${lines.join("\n")}\nUse ssh_read, ssh_write, ssh_edit, and ssh_bash for remote work on the active session; call ssh_switch {host} to change the active session mid-turn. Local read/write/edit/bash still operate on the local machine.`,
-		};
+		const others = sessions.filter((session) => session !== active).map((session) => session.id);
+		event.systemPromptOptions.sections.ssh = [
+			`SSH active session: ${active.id} (${active.remote}, cwd ${active.remoteCwd}).`,
+			others.length > 0 ? `Other open sessions: ${others.join(", ")}; ssh_switch to change.` : "",
+			"ssh_read/ssh_write/ssh_edit/ssh_bash operate on this session; local read/write/edit/bash stay local.",
+		]
+			.filter(Boolean)
+			.join(" ");
 	});
 }

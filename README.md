@@ -182,8 +182,14 @@ Sessions are keyed by remote host and stay connected while you work on another
 host. `/ssh <host>` opens a session once and afterwards only switches the active
 one — switching never tears down connections.
 
-- The four `ssh_*` tools always target the **active** session.
-- The model can switch mid-turn with the `ssh_switch` tool (`{ "host": "<id>" }`).
+- The six `ssh_*` tools (`ssh_connect`, `ssh_read`, `ssh_write`, `ssh_edit`,
+  `ssh_bash`, `ssh_switch`) are registered and active for the whole pi session;
+  they target the **active** session and fail with a clear hint when no session
+  is open.
+- The model can connect itself with the `ssh_connect` tool
+  (`{ "host": "<host from ~/.ssh/config>" }`) and switch mid-turn with
+  `ssh_switch` (`{ "host": "<id>" }`). Interactive-password hosts still need a
+  human `/ssh <host>` once.
 - `transport` (and every other option) is snapshotted per session at open time.
   Apply config edits to a running session with `/ssh reopen <host>`.
 

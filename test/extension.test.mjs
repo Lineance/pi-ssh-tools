@@ -14,7 +14,10 @@ function fakePi() {
 		tools,
 		commands,
 		handlers,
-		registerTool: (tool) => tools.set(tool.name, tool),
+		registerTool: (tool) => {
+			tools.set(tool.name, tool);
+			active.push(tool.name);
+		},
 		registerCommand: (name, command) => commands.set(name, command),
 		on: (event, handler) => handlers.set(event, handler),
 		getActiveTools: () => active,
@@ -97,22 +100,32 @@ async function openHost(pi, deps, host) {
 	await pi.commands.get("ssh").handler(host, fakeCtx());
 }
 
-test("registers the five ssh tools and the /ssh command", () => {
+test("registers the six ssh tools and the /ssh command", () => {
 	const pi = fakePi();
 	sshToolsExtension(pi);
-	assert.deepEqual([...pi.tools.keys()], ["ssh_read", "ssh_write", "ssh_edit", "ssh_bash", "ssh_switch"]);
+	assert.deepEqual([...pi.tools.keys()], [
+		"ssh_connect",
+		"ssh_read",
+		"ssh_write",
+		"ssh_edit",
+		"ssh_bash",
+		"ssh_switch",
+	]);
 	assert.ok(pi.commands.has("ssh"));
 	for (const event of ["session_start", "session_shutdown", "before_agent_start"]) {
 		assert.ok(pi.handlers.has(event), `missing ${event} handler`);
 	}
 });
 
-test("session_start leaves ssh tools inactive", async () => {
+test("ssh tools are active from session start", async () => {
 	const pi = fakePi();
 	sshToolsExtension(pi);
 	const ctx = fakeCtx();
 	await pi.handlers.get("session_start")({}, ctx);
-	assert.deepEqual(pi.activeTools(), ["read", "write", "edit", "bash"]);
+	assert.deepEqual(
+		[...pi.activeTools()].sort(),
+		["bash", "edit", "read", "ssh_bash", "ssh_connect", "ssh_edit", "ssh_read", "ssh_switch", "ssh_write", "write"],
+	);
 	assert.equal(ctx.statuses.size, 0);
 });
 
@@ -155,17 +168,15 @@ test("system prompt stays empty without sessions", async () => {
 	assert.equal(await pi.handlers.get("before_agent_start")({ systemPrompt: "base" }), undefined);
 });
 
-test("/ssh <host> opens a session, enables tools, and reports the connection", async () => {
+test("/ssh <host> opens a session and reports the connection", async () => {
 	const deps = fakeDeps();
 	const pi = fakePi();
 	sshToolsExtension(pi, deps);
 	const ctx = fakeCtx();
 	await pi.commands.get("ssh").handler("hostA", ctx);
-	const sshTools = pi.activeTools().filter((name) => name.startsWith("ssh_")).sort();
-	assert.deepEqual(sshTools, ["ssh_bash", "ssh_edit", "ssh_read", "ssh_switch", "ssh_write"]);
 	assert.deepEqual(
 		pi.activeTools().sort(),
-		["bash", "edit", "read", "ssh_bash", "ssh_edit", "ssh_read", "ssh_switch", "ssh_write", "write"],
+		["bash", "edit", "read", "ssh_bash", "ssh_connect", "ssh_edit", "ssh_read", "ssh_switch", "ssh_write", "write"],
 	);
 	const notice = ctx.notices.find((n) => /SSH mode on/.test(n.message));
 	assert.match(notice.message, /hostA \(\/home\/hostA\)/);
@@ -192,6 +203,32 @@ test("ssh_read executes the injected read ops against the active session", async
 		commands.some((c) => c.startsWith("test -r '/home/hostA/README.md'")),
 		`missing access check, got: ${commands.join(" | ")}`,
 	);
+});
+
+test("ssh_connect opens a host and reports the active session", async () => {
+	const deps = fakeDeps();
+	const pi = fakePi();
+	sshToolsExtension(pi, deps);
+	const ctx = fakeCtx();
+	const result = await pi.tools.get("ssh_connect").execute("id", { host: "hostB" }, undefined, undefined, ctx);
+	assert.match(result.content[0].text, /Active SSH session: hostB \(hostB, cwd \/home\/hostB\)/);
+	assert.equal(deps.transports.length, 1);
+	// Reconnecting an open host only switches to it; no second transport.
+	const again = await pi.tools.get("ssh_connect").execute("id2", { host: "hostB" }, undefined, undefined, ctx);
+	assert.match(again.content[0].text, /Active SSH session: hostB/);
+	assert.equal(deps.transports.length, 1);
+});
+
+test("before_agent_start records the active session as a structured section", async () => {
+	const deps = fakeDeps();
+	const pi = fakePi();
+	sshToolsExtension(pi, deps);
+	await pi.commands.get("ssh").handler("hostA", fakeCtx());
+	const event = { systemPrompt: "base", systemPromptOptions: { sections: {} } };
+	const result = await pi.handlers.get("before_agent_start")(event);
+	assert.equal(result, undefined);
+	assert.match(event.systemPromptOptions.sections.ssh, /SSH active session: hostA/);
+	assert.match(event.systemPromptOptions.sections.ssh, /local read\/write\/edit\/bash stay local/);
 });
 
 test("ssh_edit maps relative and absolute paths onto quoted remote commands", async () => {
@@ -256,17 +293,17 @@ test("/ssh off <host> closes only that host and falls back to the remaining one"
 	assert.equal(deps.transports[0].disposed, 1, "hostA transport disposed");
 	assert.equal(deps.transports[1].disposed, 0, "hostB transport untouched");
 	assert.match(ctx.notices.at(-1).message, /active session: hostB/);
-	const sshTools = pi.activeTools().filter((name) => name.startsWith("ssh_")).sort();
-	assert.deepEqual(sshTools, ["ssh_bash", "ssh_edit", "ssh_read", "ssh_switch", "ssh_write"]);
+	// Tools stay active across close; they error clearly when no session remains.
+	assert.ok(pi.activeTools().includes("ssh_read"));
 });
 
-test("closing the last session disables the tools", async () => {
+test("closing the last session keeps the tools active", async () => {
 	const pi = fakePi();
 	sshToolsExtension(pi, fakeDeps());
 	const ctx = fakeCtx();
 	await pi.commands.get("ssh").handler("hostA", ctx);
 	await pi.commands.get("ssh").handler("off", ctx);
-	assert.deepEqual(pi.activeTools(), ["read", "write", "edit", "bash"]);
+	assert.ok(pi.activeTools().includes("ssh_bash"));
 	assert.equal(ctx.statuses.size, 0);
 	assert.match(ctx.notices.at(-1).message, /SSH closed: hostA \(ssh session closed\)/);
 });
@@ -295,15 +332,16 @@ test("session_shutdown closes every session", async () => {
 	assert.equal(deps.transports.filter((t) => t.disposed === 1).length, 2);
 });
 
-test("system prompt lists all sessions and marks the active one", async () => {
+test("system prompt section lists all sessions and marks the active one", async () => {
 	const pi = fakePi();
 	sshToolsExtension(pi, fakeDeps());
 	await pi.commands.get("ssh").handler("hostA", fakeCtx());
 	await pi.commands.get("ssh").handler("hostB", fakeCtx());
-	const result = await pi.handlers.get("before_agent_start")({ systemPrompt: "base" });
-	assert.match(result.systemPrompt, /^base/);
-	assert.match(result.systemPrompt, /Active session: hostB/);
-	assert.match(result.systemPrompt, /\* hostB — hostB/);
-	assert.match(result.systemPrompt, /  hostA — hostA/);
-	assert.match(result.systemPrompt, /ssh_switch/);
+	const event = { systemPrompt: "base", systemPromptOptions: { sections: {} } };
+	const result = await pi.handlers.get("before_agent_start")(event);
+	assert.equal(result, undefined);
+	const section = event.systemPromptOptions.sections.ssh;
+	assert.match(section, /SSH active session: hostB/);
+	assert.match(section, /Other open sessions: hostA/);
+	assert.match(section, /ssh_switch/);
 });
