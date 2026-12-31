@@ -573,9 +573,15 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 				// cwd is session bookkeeping, not connection state: apply it in place
 				// instead of paying a transport rebuild to change directories.
 				if (profile.cwd?.trim()) {
+					// posix.resolve() below would resolve a non-absolute cwd against
+					// the LOCAL process.cwd(), corrupting every later remote path.
+					if (!profile.cwd.trim().startsWith("/")) {
+						throw new Error(`cwd must be an absolute remote path, got: ${profile.cwd}`);
+					}
 					existing.remoteCwd = profile.cwd;
 				}
 				const session = manager.switch(existing.remote);
+				await session.transport.statusDetail(session.remote).catch(() => {});
 				updateStatus(ctx);
 				ctx.ui.notify(
 					`SSH session switched: ${session.id} (${session.remoteCwd}) via ${session.transport.label()} - ${session.transport.connectionLine()}`,
@@ -675,7 +681,11 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			noteUiCtx(ctx);
-			const profile = normalizeTargetArg(params.cwd ? `${params.host}:${params.cwd}` : params.host, parseSshConfigProfiles());
+			const cwd = params.cwd?.trim();
+			if (cwd && !cwd.startsWith("/")) {
+				throw new Error(`cwd must be an absolute remote path, got: ${cwd}`);
+			}
+			const profile = normalizeTargetArg(cwd ? `${params.host}:${cwd}` : params.host, parseSshConfigProfiles());
 			await openOrSwitch(profile, ctx);
 			const session = manager.active;
 			// openOrSwitch swallows connect errors and keeps the previous session:
@@ -943,12 +953,15 @@ export default function sshToolsExtension(pi: ExtensionAPI, deps: SessionDeps = 
 		if (!active) {
 			return undefined;
 		}
+		const open = manager.list().map((session) => session.id);
 		return {
 			messages: [
 				...event.messages,
 				{
 					role: "system" as const,
-					content: `SSH active session: ${active.id} (${active.remote}, cwd ${active.remoteCwd})`,
+					content:
+						`SSH active session: ${active.id} (${active.remote}, cwd ${active.remoteCwd})` +
+						(open.length > 1 ? `. open: ${open.join(", ")}` : ""),
 					timestamp: Date.now(),
 				},
 			],

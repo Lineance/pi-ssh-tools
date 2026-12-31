@@ -7,7 +7,7 @@
 - Add the `ssh_connect` tool so the model can open configured SSH hosts itself.
   It verifies the resulting session actually matches the requested host, and
   `cwd` is applied in place on an already-open host (no transport rebuild) —
-  changing directories no longer reconnections anything.
+  changing directories no longer reconnects anything.
 - Deliver session state as a small trailing system message via the `context`
   hook instead of a system-prompt section or forced prompt: append-only, so the
   provider prompt prefix stays cache-stable, and turns without an open session

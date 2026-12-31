@@ -254,13 +254,31 @@ test("ssh_connect applies cwd in place without reopening the transport", async (
 	const deps = fakeDeps();
 	const pi = fakePi();
 	sshToolsExtension(pi, deps);
-	await pi.tools.get("ssh_connect").execute("id", { host: "hostA", cwd: "/var/log" }, undefined, undefined, fakeCtx());
+	await pi.tools.get("ssh_connect").execute("id", { host: "hostA" }, undefined, undefined, fakeCtx());
+	assert.equal(deps.transports.length, 1);
+	await pi.tools
+		.get("ssh_connect")
+		.execute("id2", { host: "hostA", cwd: "/var/log" }, undefined, undefined, fakeCtx());
 	assert.equal(deps.transports.length, 1, "no transport rebuild for a directory change");
 	await pi.tools
 		.get("ssh_bash")
-		.execute("id2", { command: "tail -n 5 x.log" }, undefined, undefined, fakeCtx());
+		.execute("id3", { command: "tail -n 5 x.log" }, undefined, undefined, fakeCtx());
 	const script = deps.transports[0].executed.at(-1).stdin ?? "";
 	assert.ok(script.startsWith("cd '/var/log'"), `expected cd prefix, got: ${script}`);
+});
+
+test("ssh_connect rejects a relative cwd without touching state", async () => {
+	const deps = fakeDeps();
+	const pi = fakePi();
+	sshToolsExtension(pi, deps);
+	await pi.tools.get("ssh_connect").execute("id", { host: "hostA" }, undefined, undefined, fakeCtx());
+	await assert.rejects(
+		() => pi.tools.get("ssh_connect").execute("id2", { host: "hostA", cwd: "logs" }, undefined, undefined, fakeCtx()),
+		/absolute remote path/,
+	);
+	await pi.tools.get("ssh_bash").execute("id3", { command: "pwd" }, undefined, undefined, fakeCtx());
+	const script = deps.transports[0].executed.at(-1).stdin ?? "";
+	assert.ok(script.startsWith("cd '/home/hostA'"), `state corrupted, got: ${script}`);
 });
 
 test("ssh_edit maps relative and absolute paths onto quoted remote commands", async () => {
